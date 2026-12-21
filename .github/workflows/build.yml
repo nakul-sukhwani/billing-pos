@@ -1,0 +1,114 @@
+name: Build ShopBill (Linux, Windows, Android)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-backend:
+    name: Test Pure Dart Backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: 'stable'
+          cache: true
+      - name: Analyze & Test shopbill_backend
+        working-directory: backend
+        run: |
+          dart pub get
+          dart format --output=none --set-exit-if-changed .
+          dart analyze
+          dart test
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: test-backend
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux
+          - os: windows-latest
+            target: windows
+          - os: ubuntu-latest
+            target: android
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java (Android)
+        if: matrix.target == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Install Linux GTK dependencies
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev libjsoncpp-dev
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: 'stable'
+          cache: true
+
+      - name: Generate native platform shell (do not hand-write C++/Kotlin)
+        working-directory: Frontend
+        run: flutter create . --platforms=${{ matrix.target }}
+
+      - name: Harden generated Android manifest & minSdk (secure storage)
+        if: matrix.target == 'android'
+        working-directory: Frontend
+        run: |
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/' android/app/build.gradle.kts
+          sed -i 's/android:label="shopbill_app"/android:label="ShopBill" android:allowBackup="false"/' android/app/src/main/AndroidManifest.xml
+
+      - name: Analyze, test & build
+        working-directory: Frontend
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+          if [ "${{ matrix.target }}" = "linux" ]; then
+            flutter build linux --release
+          elif [ "${{ matrix.target }}" = "android" ]; then
+            flutter build apk --release
+          fi
+
+      - name: Build Windows (.exe)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        working-directory: Frontend
+        run: flutter build windows --release
+
+      - name: Upload Linux bundle
+        if: matrix.target == 'linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shopbill-linux-release
+          path: Frontend/build/linux/x64/release/bundle/
+
+      - name: Upload Windows bundle (.exe)
+        if: matrix.target == 'windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shopbill-windows-release
+          path: Frontend/build/windows/x64/runner/release/
+
+      - name: Upload Android APK
+        if: matrix.target == 'android'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shopbill-android-apk
+          path: Frontend/build/app/outputs/flutter-apk/app-release.apk

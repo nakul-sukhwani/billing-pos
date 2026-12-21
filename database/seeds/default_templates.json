@@ -1,0 +1,117 @@
+[
+  {
+    "name": "Classic GST Invoice (A4)",
+    "paper_size": "A4",
+    "doc_type": "invoice",
+    "is_default": true,
+    "version": 1,
+    "config": {
+      "theme": "classic",
+      "logo_position": "left",
+      "accent_color": "#0F6B4E",
+      "font_size": "md",
+      "show_hsn": true,
+      "show_mrp": true,
+      "show_discount": true,
+      "show_tax_split": true,
+      "show_signature": true,
+      "show_upi_qr": true,
+      "show_bank_details": true,
+      "show_amount_words": true,
+      "show_terms": true,
+      "header_title": "TAX INVOICE"
+    }
+  },
+  {
+    "name": "Compact Invoice (A5)",
+    "paper_size": "A5",
+    "doc_type": "invoice",
+    "is_default": false,
+    "version": 1,
+    "config": {
+      "theme": "compact",
+      "logo_position": "left",
+      "accent_color": "#165A8A",
+      "font_size": "sm",
+      "show_hsn": true,
+      "show_mrp": false,
+      "show_discount": true,
+      "show_tax_split": true,
+      "show_signature": true,
+      "show_upi_qr": true,
+      "show_bank_details": false,
+      "show_amount_words": true,
+      "show_terms": true,
+      "header_title": "INVOICE"
+    }
+  },
+  {
+    "name": "Thermal Receipt (80 mm)",
+    "paper_size": "80mm",
+    "doc_type": "invoice",
+    "is_default": false,
+    "version": 1,
+    "config": {
+      "theme": "thermal",
+      "logo_position": "center",
+      "accent_color": "#1C242B",
+      "font_size": "sm",
+      "show_hsn": false,
+      "show_mrp": false,
+      "show_discount": true,
+      "show_tax_split": true,
+      "show_signature": false,
+      "show_upi_qr": true,
+      "show_bank_details": false,
+      "show_amount_words": false,
+      "show_terms": true,
+      "header_title": "CASH MEMO"
+    }
+  },
+  {
+    "name": "Thermal Receipt (58 mm)",
+    "paper_size": "58mm",
+    "doc_type": "invoice",
+    "is_default": false,
+    "version": 1,
+    "config": {
+      "theme": "thermal_compact",
+      "logo_position": "center",
+      "accent_color": "#1C242B",
+      "font_size": "xs",
+      "show_hsn": false,
+      "show_mrp": false,
+      "show_discount": false,
+      "show_tax_split": false,
+      "show_signature": false,
+      "show_upi_qr": true,
+      "show_bank_details": false,
+      "show_amount_words": false,
+      "show_terms": true,
+      "header_title": "BILL"
+    }
+  },
+  {
+    "name": "Modern Coloured (A4)",
+    "paper_size": "A4",
+    "doc_type": "invoice",
+    "is_default": false,
+    "version": 1,
+    "config": {
+      "theme": "modern",
+      "logo_position": "right",
+      "accent_color": "#1A2630",
+      "font_size": "md",
+      "show_hsn": true,
+      "show_mrp": true,
+      "show_discount": true,
+      "show_tax_split": true,
+      "show_signature": true,
+      "show_upi_qr": true,
+      "show_bank_details": true,
+      "show_amount_words": true,
+      "show_terms": true,
+      "header_title": "TAX INVOICE"
+    }
+  }
+]

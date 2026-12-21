@@ -1,0 +1,10 @@
+[
+  { "name": "Cotton Printed Saree", "name_hi": "सूती प्रिंटेड साड़ी", "barcode": "890100100001", "category": "Sarees", "unit": "PCS", "hsn_code": "5208", "gst_rate_bps": 500, "mrp_paise": 120000, "cost_price_paise": 68000, "selling_price_paise": 95000, "opening_qty": 12 },
+  { "name": "Banarasi Silk Saree", "name_hi": "बनारसी सिल्क साड़ी", "barcode": "890100100002", "category": "Sarees", "unit": "PCS", "hsn_code": "5007", "gst_rate_bps": 500, "mrp_paise": 450000, "cost_price_paise": 260000, "selling_price_paise": 385000, "opening_qty": 4 },
+  { "name": "Basmati Rice 5kg", "name_hi": "बासमती चावल 5 किग्रा", "barcode": "890100100003", "category": "Grocery", "unit": "BAG", "hsn_code": "1006", "gst_rate_bps": 500, "mrp_paise": 62000, "cost_price_paise": 44000, "selling_price_paise": 56000, "opening_qty": 20 },
+  { "name": "Mustard Oil 1L", "name_hi": "सरसों का तेल 1 लीटर", "barcode": "890100100004", "category": "Grocery", "unit": "BTL", "hsn_code": "1514", "gst_rate_bps": 500, "mrp_paise": 19500, "cost_price_paise": 14800, "selling_price_paise": 17800, "opening_qty": 3 },
+  { "name": "Steel Tiffin Box 3-Tier", "name_hi": "स्टील टिफिन बॉक्स", "barcode": "890100100005", "category": "Kitchen", "unit": "PCS", "hsn_code": "7323", "gst_rate_bps": 1200, "mrp_paise": 65000, "cost_price_paise": 39000, "selling_price_paise": 54000, "opening_qty": 10 },
+  { "name": "LED Bulb 9W", "name_hi": "एलईडी बल्ब 9W", "barcode": "890100100006", "category": "Electrical", "unit": "PCS", "hsn_code": "8539", "gst_rate_bps": 1800, "mrp_paise": 14000, "cost_price_paise": 7200, "selling_price_paise": 11000, "opening_qty": 25 },
+  { "name": "Notebook A4 200p", "name_hi": "नोटबुक A4 200 पेज", "barcode": "890100100007", "category": "Stationery", "unit": "PCS", "hsn_code": "4820", "gst_rate_bps": 1200, "mrp_paise": 8500, "cost_price_paise": 5200, "selling_price_paise": 7500, "opening_qty": 40 },
+  { "name": "Toor Dal 1kg", "name_hi": "तूर दाल 1 किग्रा", "barcode": "890100100008", "category": "Grocery", "unit": "PKT", "hsn_code": "0713", "gst_rate_bps": 0, "mrp_paise": 18000, "cost_price_paise": 14000, "selling_price_paise": 16500, "opening_qty": 15 }
+]

@@ -1,0 +1,42 @@
+# Dart / Flutter
+**/.dart_tool/
+**/build/
+**/.flutter-plugins-dependencies
+**/coverage/
+**/.pub-cache/
+**/.pub/
+**/doc/api/
+
+# IDE & OS
+.DS_Store
+*.swp
+*.log
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# Secrets, keys & local signing
+*.env
+*.env.*
+*.key
+*.pem
+*.jks
+*.keystore
+local.properties
+
+# Local runtime databases, backups, exports & user media (never commit shop data)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.db
+*.bak
+database/data/*
+database/backups/*
+database/archives/*
+database/exports/*
+database/media/logos/*
+database/media/products/*
+database/media/signatures/*
+!database/**/.gitkeep
