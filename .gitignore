@@ -24,6 +24,9 @@
 *.jks
 *.keystore
 local.properties
+supabase/.temp/
+*private_key*
+*.secret*
 
 # Local runtime databases, backups, exports & user media (never commit shop data)
 *.sqlite

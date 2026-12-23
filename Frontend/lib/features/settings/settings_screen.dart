@@ -14,6 +14,7 @@ import '../../core/theme/app_theme.dart';
 import '../../platform/invoice_pdf_renderer.dart';
 import '../../platform/secure_key_store.dart';
 import '../../state/app_providers.dart';
+import '../auth/license_activation_screen.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key, required this.env, required this.user});
@@ -1129,7 +1130,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 }
 
-class _CloudSyncTab extends StatefulWidget {
+class _CloudSyncTab extends ConsumerStatefulWidget {
   const _CloudSyncTab({
     required this.env,
     required this.shopId,
@@ -1143,10 +1144,10 @@ class _CloudSyncTab extends StatefulWidget {
   final VoidCallback onSynced;
 
   @override
-  State<_CloudSyncTab> createState() => _CloudSyncTabState();
+  ConsumerState<_CloudSyncTab> createState() => _CloudSyncTabState();
 }
 
-class _CloudSyncTabState extends State<_CloudSyncTab> {
+class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
   final _keyStore = SecureKeyStore();
   final _urlCtrl = TextEditingController();
   final _anonKeyCtrl = TextEditingController();
@@ -1306,9 +1307,61 @@ class _CloudSyncTabState extends State<_CloudSyncTab> {
   Widget build(BuildContext context) {
     if (_loading) return const Center(child: CircularProgressIndicator());
     final connected = _session != null;
+    final license = ref.watch(licenseStatusProvider).asData?.value;
+    final canSync = license?.canUseCloudSync ?? true;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        if (license != null)
+          Card(
+            margin: const EdgeInsets.only(bottom: 12),
+            child: ListTile(
+              leading: Icon(
+                license.canWrite ? Icons.verified_outlined : Icons.lock_clock,
+                color: license.canWrite
+                    ? ShopBillColors.primary
+                    : ShopBillColors.dangerInk,
+              ),
+              title: Text(
+                'Plan: ${license.plan.label}',
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              subtitle: Text(
+                '${license.licenseKeyMasked != null ? '${license.licenseKeyMasked} · ' : ''}'
+                '${license.message}\nDevice ID: ${widget.env.deviceId}',
+              ),
+              trailing: OutlinedButton(
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => LicenseActivationScreen(
+                        env: widget.env,
+                        allowBack: true,
+                      ),
+                    ),
+                  );
+                },
+                child: const Text('Activate / Move'),
+              ),
+            ),
+          ),
+        if (!canSync)
+          Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: ShopBillColors.warningBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: ShopBillColors.ledgerBorder),
+            ),
+            child: const Text(
+              'Cloud Sync requires a Sync Pro license (or active 7-day trial). Local offline billing & backups continue working.',
+              style: TextStyle(
+                fontSize: 12.5,
+                color: ShopBillColors.warningInk,
+              ),
+            ),
+          ),
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(

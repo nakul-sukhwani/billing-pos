@@ -8,6 +8,7 @@ import 'package:shopbill_backend/shopbill_backend.dart';
 
 import 'core/i18n/strings.dart';
 import 'core/theme/app_theme.dart';
+import 'features/auth/license_activation_screen.dart';
 import 'features/billing/billing_screen.dart';
 import 'features/customers/customers_screen.dart';
 import 'features/dashboard/dashboard_screen.dart';
@@ -31,6 +32,7 @@ class AppShell extends ConsumerWidget {
     final index = ref.watch(navIndexProvider);
     final shopAsync = ref.watch(shopProvider);
     final shopName = shopAsync.asData?.value.name ?? s.t('app_title');
+    final license = ref.watch(licenseStatusProvider).asData?.value;
 
     final items = <_NavItem>[
       _NavItem(icon: Icons.dashboard_outlined, label: s.t('nav_dashboard')),
@@ -201,7 +203,16 @@ class AppShell extends ConsumerWidget {
                     ],
                   ),
                 ),
-                Expanded(child: pages[index]),
+                Expanded(
+                  child: Column(
+                    children: [
+                      if (license != null &&
+                          license.kind != LicenseStateKind.activePaid)
+                        _LicenseBanner(env: env, status: license),
+                      Expanded(child: pages[index]),
+                    ],
+                  ),
+                ),
               ],
             ),
           );
@@ -225,7 +236,14 @@ class AppShell extends ConsumerWidget {
               ),
             ],
           ),
-          body: pages[index],
+          body: Column(
+            children: [
+              if (license != null &&
+                  license.kind != LicenseStateKind.activePaid)
+                _LicenseBanner(env: env, status: license),
+              Expanded(child: pages[index]),
+            ],
+          ),
           bottomNavigationBar: Container(
             decoration: const BoxDecoration(
               border: Border(
@@ -316,4 +334,61 @@ class _NavItem {
   const _NavItem({required this.icon, required this.label});
   final IconData icon;
   final String label;
+}
+
+class _LicenseBanner extends StatelessWidget {
+  const _LicenseBanner({required this.env, required this.status});
+  final AppEnv env;
+  final LicenseStatus status;
+
+  @override
+  Widget build(BuildContext context) {
+    final isExpired = !status.canWrite;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+      color: isExpired ? ShopBillColors.dangerBg : ShopBillColors.warningBg,
+      child: Row(
+        children: [
+          Icon(
+            isExpired ? Icons.lock_clock_outlined : Icons.hourglass_bottom,
+            size: 16,
+            color: isExpired
+                ? ShopBillColors.dangerInk
+                : ShopBillColors.warningInk,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              status.message,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: isExpired
+                    ? ShopBillColors.dangerInk
+                    : ShopBillColors.warningInk,
+              ),
+            ),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              foregroundColor: isExpired
+                  ? ShopBillColors.dangerInk
+                  : ShopBillColors.warningInk,
+              visualDensity: VisualDensity.compact,
+            ),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) =>
+                      LicenseActivationScreen(env: env, allowBack: true),
+                ),
+              );
+            },
+            child: Text(isExpired ? 'Activate / Renew' : 'Activate License'),
+          ),
+        ],
+      ),
+    );
+  }
 }

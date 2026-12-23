@@ -1,0 +1,190 @@
+/// Online license activation, free Supabase Email OTP, and device transfer.
+/// Called ONLY once at activation or device change; daily billing runs offline.
+library;
+
+import 'dart:convert';
+import 'dart:io';
+
+import '../sync/supabase_sync_service.dart';
+import 'license_verifier.dart';
+
+class LicenseDeviceInfo {
+  const LicenseDeviceInfo({
+    required this.deviceId,
+    required this.platform,
+    this.deviceLabel = '',
+    this.lastActivatedAt = '',
+  });
+
+  final String deviceId;
+  final String platform;
+  final String deviceLabel;
+  final String lastActivatedAt;
+
+  factory LicenseDeviceInfo.fromJson(Map<String, dynamic> j) =>
+      LicenseDeviceInfo(
+        deviceId: (j['device_id'] as String?) ?? '',
+        platform: (j['platform'] as String?) ?? '',
+        deviceLabel: (j['device_label'] as String?) ?? '',
+        lastActivatedAt: (j['last_activated_at'] as String?) ?? '',
+      );
+}
+
+class DeviceLimitException implements Exception {
+  const DeviceLimitException({
+    required this.message,
+    required this.existingDevices,
+  });
+
+  final String message;
+  final List<LicenseDeviceInfo> existingDevices;
+
+  @override
+  String toString() => message;
+}
+
+class LicenseService {
+  LicenseService({
+    required this.projectUrl,
+    required this.anonKey,
+    HttpClient? httpClient,
+  }) : _client = httpClient ?? HttpClient() {
+    _client.connectionTimeout = const Duration(seconds: 15);
+  }
+
+  final String projectUrl;
+  final String anonKey;
+  final HttpClient _client;
+
+  String get _baseUrl {
+    final t = projectUrl.trim();
+    return t.endsWith('/') ? t.substring(0, t.length - 1) : t;
+  }
+
+  void close() => _client.close(force: false);
+
+  Future<({int status, String body})> _rawRequest({
+    required String method,
+    required String path,
+    String? bearerToken,
+    Object? body,
+  }) async {
+    final req = await _client.openUrl(method, Uri.parse('$_baseUrl$path'));
+    req.headers.set('apikey', anonKey.trim());
+    req.headers.set('Content-Type', 'application/json');
+    req.headers.set('Accept', 'application/json');
+    if (bearerToken != null && bearerToken.isNotEmpty) {
+      req.headers.set('Authorization', 'Bearer $bearerToken');
+    }
+    if (body != null) req.write(jsonEncode(body));
+    final res = await req.close();
+    return (status: res.statusCode, body: await utf8.decodeStream(res));
+  }
+
+  /// Sends a free 6-digit Email OTP via Supabase Auth.
+  Future<void> sendEmailOtp({required String email}) async {
+    final res = await _rawRequest(
+      method: 'POST',
+      path: '/auth/v1/otp',
+      body: {'email': email.trim(), 'create_user': true},
+    );
+    if (res.status < 200 || res.status >= 300) {
+      throw SyncException('Could not send OTP (${res.status}): ${res.body}');
+    }
+  }
+
+  /// Verifies the 6-digit Email OTP and returns a Supabase Auth session.
+  Future<SupabaseSession> verifyEmailOtp({
+    required String email,
+    required String otpCode,
+  }) async {
+    final res = await _rawRequest(
+      method: 'POST',
+      path: '/auth/v1/verify',
+      body: {'type': 'email', 'email': email.trim(), 'token': otpCode.trim()},
+    );
+    if (res.status < 200 || res.status >= 300) {
+      throw SyncException('Invalid OTP (${res.status}): ${res.body}');
+    }
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final user = (data['user'] as Map<String, dynamic>?) ?? const {};
+    return SupabaseSession(
+      accessToken: (data['access_token'] as String?) ?? '',
+      refreshToken: (data['refresh_token'] as String?) ?? '',
+      userId: (user['id'] as String?) ?? '',
+      email: (user['email'] as String?) ?? email.trim(),
+    );
+  }
+
+  /// Activates [licenseKey] on [deviceId]. Throws [DeviceLimitException] on HTTP 409.
+  Future<LicenseToken> activateLicense({
+    required SupabaseSession session,
+    required String licenseKey,
+    required String deviceId,
+    required String platform,
+    String deviceLabel = '',
+  }) => _callActivateFn(
+    session: session,
+    body: {
+      'action': 'activate',
+      'license_key': licenseKey.trim().toUpperCase(),
+      'device_id': deviceId,
+      'platform': platform,
+      'device_label': deviceLabel,
+    },
+  );
+
+  /// Transfers [licenseKey] from [oldDeviceId] to [newDeviceId] (limit: 2 per 30 days).
+  Future<LicenseToken> transferLicense({
+    required SupabaseSession session,
+    required String licenseKey,
+    required String oldDeviceId,
+    required String newDeviceId,
+    required String platform,
+    String deviceLabel = '',
+  }) => _callActivateFn(
+    session: session,
+    body: {
+      'action': 'transfer',
+      'license_key': licenseKey.trim().toUpperCase(),
+      'old_device_id': oldDeviceId,
+      'device_id': newDeviceId,
+      'platform': platform,
+      'device_label': deviceLabel,
+    },
+  );
+
+  Future<LicenseToken> _callActivateFn({
+    required SupabaseSession session,
+    required Map<String, dynamic> body,
+  }) async {
+    final res = await _rawRequest(
+      method: 'POST',
+      path: '/functions/v1/activate-license',
+      bearerToken: session.accessToken,
+      body: body,
+    );
+    final decoded = res.body.trim().isEmpty
+        ? <String, dynamic>{}
+        : jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.status == 409) {
+      final rawDevices = (decoded['devices'] as List?) ?? const [];
+      throw DeviceLimitException(
+        message:
+            (decoded['error'] as String?) ??
+            'License already active on maximum allowed devices.',
+        existingDevices: rawDevices
+            .cast<Map<String, dynamic>>()
+            .map(LicenseDeviceInfo.fromJson)
+            .toList(),
+      );
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw SyncException(
+        (decoded['error'] as String?) ??
+            'Activation failed (${res.status}): ${res.body}',
+      );
+    }
+    return LicenseToken.fromJson(decoded);
+  }
+}

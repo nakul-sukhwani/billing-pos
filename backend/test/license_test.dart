@@ -1,0 +1,210 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cryptography/cryptography.dart';
+import 'package:shopbill_backend/shopbill_backend.dart';
+import 'package:test/test.dart';
+
+void main() {
+  test(
+    'Ed25519 offline token verifies validly and rejects tamper, wrong device, expiry, and rollback',
+    () async {
+      final ed = Ed25519();
+      final keyPair = await ed.newKeyPair();
+      final pubKey = await keyPair.extractPublicKey();
+      final pubB64 = base64Encode(pubKey.bytes);
+
+      final now = DateTime.utc(2026, 12, 23, 12);
+      final payload = LicensePayload(
+        version: 1,
+        licenseKey: 'SB-TEST-0001',
+        email: 'owner@shop.test',
+        plan: LicensePlan.syncPro,
+        deviceId: 'DEV-AAA111',
+        issuedAt: now.toIso8601String(),
+        expiresAt: now.add(const Duration(days: 30)).toIso8601String(),
+      );
+      final sig = await ed.sign(
+        utf8.encode(payload.toCanonicalJson()),
+        keyPair: keyPair,
+      );
+      final token = LicenseToken(
+        payload: payload,
+        signatureB64: base64Encode(sig.bytes),
+      );
+
+      final valid = await LicenseVerifier.verifyOfflineToken(
+        token: token,
+        expectedDeviceId: 'DEV-AAA111',
+        publicKeyB64: pubB64,
+        nowUtc: now,
+      );
+      expect(valid.kind, LicenseStateKind.activePaid);
+      expect(valid.canWrite, isTrue);
+      expect(valid.canUseCloudSync, isTrue);
+
+      // Tampered plan fails signature check
+      final tamperedToken = LicenseToken(
+        payload: LicensePayload(
+          version: 1,
+          licenseKey: payload.licenseKey,
+          email: payload.email,
+          plan: LicensePlan.desktopOnly,
+          deviceId: payload.deviceId,
+          issuedAt: payload.issuedAt,
+          expiresAt: payload.expiresAt,
+        ),
+        signatureB64: token.signatureB64,
+      );
+      final tampered = await LicenseVerifier.verifyOfflineToken(
+        token: tamperedToken,
+        expectedDeviceId: 'DEV-AAA111',
+        publicKeyB64: pubB64,
+        nowUtc: now,
+      );
+      expect(tampered.kind, LicenseStateKind.tampered);
+      expect(tampered.canWrite, isFalse);
+
+      // Wrong device rejected
+      final wrongDev = await LicenseVerifier.verifyOfflineToken(
+        token: token,
+        expectedDeviceId: 'DEV-BBB222',
+        publicKeyB64: pubB64,
+        nowUtc: now,
+      );
+      expect(wrongDev.kind, LicenseStateKind.unlicensed);
+
+      // Expired token -> read-only (GST export preserved)
+      final expired = await LicenseVerifier.verifyOfflineToken(
+        token: token,
+        expectedDeviceId: 'DEV-AAA111',
+        publicKeyB64: pubB64,
+        nowUtc: now.add(const Duration(days: 31)),
+      );
+      expect(expired.kind, LicenseStateKind.expired);
+      expect(expired.isReadOnly, isTrue);
+      expect(expired.canWrite, isFalse);
+
+      // Gross clock rollback >24h rejected
+      final rollback = await LicenseVerifier.verifyOfflineToken(
+        token: token,
+        expectedDeviceId: 'DEV-AAA111',
+        publicKeyB64: pubB64,
+        nowUtc: now,
+        lastSeenUtc: now.add(const Duration(hours: 30)),
+      );
+      expect(rollback.kind, LicenseStateKind.tampered);
+    },
+  );
+
+  test('7-day free trial counts remaining days and expires read-only', () {
+    final start = DateTime.utc(2026, 12, 1);
+    final day2 = LicenseVerifier.evaluateTrial(
+      trialStartUtc: start,
+      nowUtc: start.add(const Duration(days: 1, hours: 12)),
+    );
+    expect(day2.kind, LicenseStateKind.activeTrial);
+    expect(day2.canWrite, isTrue);
+    expect(day2.trialDaysRemaining, 6);
+
+    final day8 = LicenseVerifier.evaluateTrial(
+      trialStartUtc: start,
+      nowUtc: start.add(const Duration(days: 8)),
+    );
+    expect(day8.kind, LicenseStateKind.expired);
+    expect(day8.isReadOnly, isTrue);
+    expect(day8.canWrite, isFalse);
+  });
+
+  test(
+    'LicenseService handles Email OTP, activation, 409 device limit, and transfer',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        final path = req.uri.path;
+        final body =
+            jsonDecode(await utf8.decodeStream(req)) as Map<String, dynamic>;
+        req.response.headers.contentType = ContentType.json;
+
+        if (path == '/auth/v1/otp') {
+          req.response.write(jsonEncode({}));
+        } else if (path == '/auth/v1/verify') {
+          req.response.write(
+            jsonEncode({
+              'access_token': 'jwt-1',
+              'refresh_token': 'ref-1',
+              'user': {'id': 'u1', 'email': body['email']},
+            }),
+          );
+        } else if (path == '/functions/v1/activate-license') {
+          if (body['action'] == 'activate' && body['device_id'] == 'DEV-NEW') {
+            req.response.statusCode = 409;
+            req.response.write(
+              jsonEncode({
+                'error': 'License already active on 1/1 device(s).',
+                'devices': [
+                  {
+                    'device_id': 'DEV-OLD',
+                    'platform': 'linux',
+                    'device_label': 'Shop PC',
+                  },
+                ],
+              }),
+            );
+          } else {
+            req.response.write(
+              jsonEncode({
+                'payload': {
+                  'v': 1,
+                  'license_key': body['license_key'],
+                  'email': 'owner@shop.test',
+                  'plan': 'desktop_only',
+                  'device_id': body['device_id'],
+                  'issued_at': '2026-12-23T12:00:00.000Z',
+                  'expires_at': null,
+                },
+                'sig': 'c2ln',
+              }),
+            );
+          }
+        }
+        await req.response.close();
+      });
+
+      final svc = LicenseService(
+        projectUrl: 'http://127.0.0.1:${server.port}',
+        anonKey: 'anon-test',
+      );
+      try {
+        await svc.sendEmailOtp(email: 'owner@shop.test');
+        final session = await svc.verifyEmailOtp(
+          email: 'owner@shop.test',
+          otpCode: '123456',
+        );
+        expect(session.accessToken, 'jwt-1');
+
+        await expectLater(
+          svc.activateLicense(
+            session: session,
+            licenseKey: 'SB-1111-2222',
+            deviceId: 'DEV-NEW',
+            platform: 'android',
+          ),
+          throwsA(isA<DeviceLimitException>()),
+        );
+
+        final transferred = await svc.transferLicense(
+          session: session,
+          licenseKey: 'SB-1111-2222',
+          oldDeviceId: 'DEV-OLD',
+          newDeviceId: 'DEV-NEW',
+          platform: 'android',
+        );
+        expect(transferred.payload.deviceId, 'DEV-NEW');
+      } finally {
+        svc.close();
+        await server.close(force: true);
+      }
+    },
+  );
+}

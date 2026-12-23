@@ -117,3 +117,34 @@ final templatesProvider = FutureProvider<List<InvoiceTemplate>>((ref) async {
   final env = await ref.watch(appEnvProvider.future);
   return env.store.listTemplates();
 });
+
+final licenseStatusProvider = FutureProvider<LicenseStatus>((ref) async {
+  final env = await ref.watch(appEnvProvider.future);
+  final keyStore = SecureKeyStore();
+  final now = DateTime.now().toUtc();
+  final lastSeen = await keyStore.readLastSeenUtc();
+
+  final token = await keyStore.readLicenseToken();
+  final LicenseStatus status;
+  if (token != null) {
+    status = await LicenseVerifier.verifyOfflineToken(
+      token: token,
+      expectedDeviceId: env.deviceId,
+      nowUtc: now,
+      lastSeenUtc: lastSeen,
+    );
+  } else {
+    final trialStart = await keyStore.getOrCreateTrialStartUtc();
+    status = LicenseVerifier.evaluateTrial(
+      trialStartUtc: trialStart,
+      nowUtc: now,
+      lastSeenUtc: lastSeen,
+    );
+  }
+
+  // Only advance last_seen monotonically so clock rollback stays detectable.
+  if (lastSeen == null || now.isAfter(lastSeen)) {
+    await keyStore.writeLastSeenUtc(now);
+  }
+  return status;
+});

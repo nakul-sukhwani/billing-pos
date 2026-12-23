@@ -15,7 +15,42 @@ class SecureKeyStore {
   static const _dbKeySlot = 'shopbill_sqlite3mc_key_hex';
   static const _deviceIdSlot = 'shopbill_device_id';
   static const _supabaseSessionSlot = 'shopbill_supabase_session';
+  static const _licenseTokenSlot = 'shopbill_license_token';
+  static const _trialStartSlot = 'shopbill_trial_start_utc';
+  static const _lastSeenSlot = 'shopbill_last_seen_utc';
   static const _uuid = Uuid();
+
+  Future<void> saveLicenseToken(LicenseToken token) =>
+      _storage.write(key: _licenseTokenSlot, value: jsonEncode(token.toJson()));
+
+  Future<LicenseToken?> readLicenseToken() async {
+    final raw = await _storage.read(key: _licenseTokenSlot);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      return LicenseToken.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> clearLicenseToken() => _storage.delete(key: _licenseTokenSlot);
+
+  Future<DateTime> getOrCreateTrialStartUtc() async {
+    final raw = await _storage.read(key: _trialStartSlot);
+    final parsed = raw == null ? null : DateTime.tryParse(raw)?.toUtc();
+    if (parsed != null) return parsed;
+    final now = DateTime.now().toUtc();
+    await _storage.write(key: _trialStartSlot, value: now.toIso8601String());
+    return now;
+  }
+
+  Future<DateTime?> readLastSeenUtc() async {
+    final raw = await _storage.read(key: _lastSeenSlot);
+    return raw == null ? null : DateTime.tryParse(raw)?.toUtc();
+  }
+
+  Future<void> writeLastSeenUtc(DateTime utc) =>
+      _storage.write(key: _lastSeenSlot, value: utc.toUtc().toIso8601String());
 
   Future<void> saveSupabaseSession(SupabaseSession session) => _storage.write(
     key: _supabaseSessionSlot,

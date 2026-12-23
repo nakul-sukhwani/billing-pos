@@ -846,6 +846,18 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
   }
 
   Future<void> _saveBill({required bool printAfter}) async {
+    final license = ref.read(licenseStatusProvider).asData?.value;
+    if (license != null && !license.canWrite) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: ShopBillColors.dangerInk,
+          content: Text(
+            '${license.message} Open Settings -> Cloud Sync to activate.',
+          ),
+        ),
+      );
+      return;
+    }
     if (_cart.isEmpty) return;
     final gstin = _gstinCtrl.text.trim().toUpperCase();
     if (_docMode == DocMode.taxInvoice &&
