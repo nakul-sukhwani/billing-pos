@@ -67,9 +67,14 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Generate native platform shell (do not hand-write C++/Kotlin)
+      - name: Generate native platform shell (only if missing)
+        shell: bash
         working-directory: Frontend
-        run: flutter create . --platforms=${{ matrix.target }}
+        run: |
+          if [ ! -d "${{ matrix.target }}" ]; then
+            flutter create . --platforms=${{ matrix.target }}
+          fi
+          rm -f test/widget_test.dart
 
       - name: Harden generated Android manifest & minSdk (secure storage)
         if: matrix.target == 'android'
