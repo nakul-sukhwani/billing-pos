@@ -48,12 +48,27 @@ function timingSafeEqualHex(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function signCanonicalPayload(payload: Record<string, unknown>, seedB64: string): Promise<string> {
-  const seed = b64ToBytes(seedB64);
-  if (seed.length !== 32) throw new Error("ED25519_PRIVATE_KEY_B64 must be 32 raw bytes");
-  const pkcs8 = new Uint8Array(PKCS8_ED25519_PREFIX.length + seed.length);
+function normalizeSeedToPkcs8(rawSecret: string): Uint8Array {
+  const cleaned = rawSecret
+    .replace(/-----BEGIN [^-]+-----/g, "")
+    .replace(/-----END [^-]+-----/g, "")
+    .replace(/[\s"']/g, "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  const bytes = b64ToBytes(cleaned);
+  if (bytes.length === 48) return bytes;
+  const seed = bytes.length === 64 ? bytes.subarray(0, 32) : bytes;
+  if (seed.length !== 32) {
+    throw new Error(`ED25519_PRIVATE_KEY_B64 must be 32, 48, or 64 bytes (got ${bytes.length})`);
+  }
+  const pkcs8 = new Uint8Array(PKCS8_ED25519_PREFIX.length + 32);
   pkcs8.set(PKCS8_ED25519_PREFIX, 0);
   pkcs8.set(seed, PKCS8_ED25519_PREFIX.length);
+  return pkcs8;
+}
+
+async function signCanonicalPayload(payload: Record<string, unknown>, seedB64: string): Promise<string> {
+  const pkcs8 = normalizeSeedToPkcs8(seedB64);
   const key = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
   // Exact field order matching Dart's LicensePayload.toCanonicalJson()
   const canonical = JSON.stringify({
@@ -183,6 +198,24 @@ Deno.serve(async (req) => {
   const existing = devices ?? [];
   const alreadyBound = existing.some((d) => d.device_id === deviceId);
 
+  // Sign before mutating license_devices so a signing/secret error never leaves a half-bound device.
+  const payload = {
+    v: 1,
+    license_key: lic.license_key,
+    email: callerEmail,
+    plan: lic.plan,
+    device_id: deviceId,
+    issued_at: new Date().toISOString(),
+    expires_at: lic.expires_at ?? null,
+  };
+  let sig: string;
+  try {
+    sig = await signCanonicalPayload(payload, privSeedB64);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return json({ error: `Signing failed: ${msg}` }, 500);
+  }
+
   if (action === "transfer") {
     if (!oldDeviceId) return json({ error: "old_device_id required for transfer" }, 400);
     if (oldDeviceId === deviceId) {
@@ -263,16 +296,6 @@ Deno.serve(async (req) => {
       );
   }
 
-  const payload = {
-    v: 1,
-    license_key: lic.license_key,
-    email: callerEmail,
-    plan: lic.plan,
-    device_id: deviceId,
-    issued_at: new Date().toISOString(),
-    expires_at: lic.expires_at ?? null,
-  };
-  const sig = await signCanonicalPayload(payload, privSeedB64);
   const companyProfile =
     lic.company_profile && typeof lic.company_profile === "object"
       ? lic.company_profile
