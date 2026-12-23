@@ -142,6 +142,19 @@ class _LicenseActivationScreenState
     }
   }
 
+  Future<void> _changeEmail() async {
+    await _keyStore.clearSupabaseSession();
+    if (!mounted) return;
+    setState(() {
+      _session = null;
+      _otpSent = false;
+      _otpCtrl.clear();
+      _limitDevices = const [];
+      _status = null;
+      _error = null;
+    });
+  }
+
   Future<void> _activate({String? transferFromDeviceId}) async {
     final session = _session;
     final key = _licenseKeyCtrl.text.trim().toUpperCase();
@@ -324,7 +337,7 @@ class _LicenseActivationScreenState
                               ),
                             ),
                             TextButton(
-                              onPressed: () => setState(() => _session = null),
+                              onPressed: _busy ? null : _changeEmail,
                               child: const Text('Change'),
                             ),
                           ],

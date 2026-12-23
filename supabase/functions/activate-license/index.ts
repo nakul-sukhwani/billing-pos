@@ -79,6 +79,9 @@ Deno.serve(async (req) => {
 
   const body = await req.json().catch(() => ({}));
   const action = String(body.action ?? "activate");
+  if (action !== "activate" && action !== "transfer") {
+    return json({ error: "Invalid action" }, 400);
+  }
   const licenseKey = String(body.license_key ?? "").trim().toUpperCase();
   const deviceId = String(body.device_id ?? "").trim();
   const platform = String(body.platform ?? "android").trim().toLowerCase();
@@ -97,63 +100,118 @@ Deno.serve(async (req) => {
     .eq("license_key", licenseKey)
     .maybeSingle();
 
-  if (licErr || !lic) return json({ error: "License key not found" }, 404);
+  if (licErr) return json({ error: "Failed to load license" }, 500);
+  if (!lic) return json({ error: "License key not found" }, 404);
   if (lic.status !== "active") return json({ error: `License is ${lic.status}` }, 403);
   if (lic.expires_at && new Date(lic.expires_at).getTime() < Date.now()) {
     return json({ error: "License has expired" }, 403);
   }
+  if (lic.plan === "desktop_only" && platform === "android") {
+    return json({ error: "Desktop Only license cannot be activated on Android." }, 403);
+  }
+  if (lic.plan === "mobile_only" && platform !== "android") {
+    return json({ error: "Mobile Only license cannot be activated on desktop." }, 403);
+  }
 
-  // Bind email on first activation, reject different emails afterwards
+  // Atomically claim owner_email on first activation to prevent concurrent overwrite.
   if (!lic.owner_email) {
-    await admin.from("licenses").update({ owner_email: callerEmail, updated_at: new Date().toISOString() }).eq("id", lic.id);
+    const { data: claimed, error: claimErr } = await admin
+      .from("licenses")
+      .update({ owner_email: callerEmail, updated_at: new Date().toISOString() })
+      .eq("id", lic.id)
+      .is("owner_email", null)
+      .select("owner_email")
+      .maybeSingle();
+    if (claimErr) return json({ error: "Failed to claim license" }, 500);
+    if (!claimed) {
+      const { data: reloaded, error: reloadErr } = await admin
+        .from("licenses")
+        .select("owner_email")
+        .eq("id", lic.id)
+        .maybeSingle();
+      if (reloadErr) return json({ error: "Failed to verify license owner" }, 500);
+      if (String(reloaded?.owner_email ?? "").toLowerCase() !== callerEmail) {
+        return json({ error: "This license key is registered to another email." }, 403);
+      }
+    }
   } else if (String(lic.owner_email).toLowerCase() !== callerEmail) {
     return json({ error: "This license key is registered to another email." }, 403);
   }
 
-  const { data: devices } = await admin
+  const { data: devices, error: devErr } = await admin
     .from("license_devices")
     .select("device_id, platform, device_label, last_activated_at")
     .eq("license_id", lic.id);
+  if (devErr) return json({ error: "Failed to load registered devices" }, 500);
   const existing = devices ?? [];
   const alreadyBound = existing.some((d) => d.device_id === deviceId);
 
   if (action === "transfer") {
     if (!oldDeviceId) return json({ error: "old_device_id required for transfer" }, 400);
+    if (oldDeviceId === deviceId) {
+      return json({ error: "New device must differ from old device." }, 400);
+    }
     if (!existing.some((d) => d.device_id === oldDeviceId)) {
       return json({ error: "Old device is not registered on this license" }, 404);
     }
     const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-    const { count } = await admin
+    const { count, error: countErr } = await admin
       .from("license_transfers")
       .select("id", { count: "exact", head: true })
       .eq("license_id", lic.id)
       .gte("transferred_at", since);
+    if (countErr) return json({ error: "Failed to check transfer quota" }, 500);
     if ((count ?? 0) >= MAX_TRANSFERS_PER_30_DAYS) {
       return json({ error: "Transfer limit reached (max 2 transfers per 30 days). Contact support." }, 429);
     }
-    await admin.from("license_devices").delete().eq("license_id", lic.id).eq("device_id", oldDeviceId);
-    await admin.from("license_devices").upsert(
+    const { error: delErr } = await admin
+      .from("license_devices")
+      .delete()
+      .eq("license_id", lic.id)
+      .eq("device_id", oldDeviceId);
+    if (delErr) return json({ error: "Failed to remove old device" }, 500);
+    const { error: upsertErr } = await admin.from("license_devices").upsert(
       { license_id: lic.id, device_id: deviceId, platform, device_label: deviceLabel, last_activated_at: new Date().toISOString() },
       { onConflict: "license_id,device_id" },
     );
-    await admin.from("license_transfers").insert({
+    if (upsertErr) return json({ error: "Failed to register new device" }, 500);
+    const { error: logErr } = await admin.from("license_transfers").insert({
       license_id: lic.id,
       old_device_id: oldDeviceId,
       new_device_id: deviceId,
     });
+    if (logErr) return json({ error: "Failed to record transfer" }, 500);
   } else if (alreadyBound) {
-    await admin
+    const { error: updErr } = await admin
       .from("license_devices")
       .update({ platform, device_label: deviceLabel, last_activated_at: new Date().toISOString() })
       .eq("license_id", lic.id)
       .eq("device_id", deviceId);
+    if (updErr) return json({ error: "Failed to update device record" }, 500);
   } else if (existing.length < lic.max_devices) {
-    await admin.from("license_devices").insert({
+    const { error: insErr } = await admin.from("license_devices").insert({
       license_id: lic.id,
       device_id: deviceId,
       platform,
       device_label: deviceLabel,
     });
+    if (insErr) return json({ error: "Failed to register device" }, 500);
+    // shortcut: post-insert recount guards concurrent overflow; move to a Postgres RPC if contention grows.
+    const { count: afterCount, error: afterErr } = await admin
+      .from("license_devices")
+      .select("id", { count: "exact", head: true })
+      .eq("license_id", lic.id);
+    if (afterErr) return json({ error: "Failed to verify device count" }, 500);
+    if ((afterCount ?? 0) > lic.max_devices) {
+      await admin.from("license_devices").delete().eq("license_id", lic.id).eq("device_id", deviceId);
+      return json(
+        {
+          error: `License is already active on ${lic.max_devices}/${lic.max_devices} device(s).`,
+          devices: existing,
+        },
+        409,
+      );
+    }
   } else {
     return json(
       {

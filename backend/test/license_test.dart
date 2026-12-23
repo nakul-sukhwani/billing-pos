@@ -94,6 +94,35 @@ void main() {
         lastSeenUtc: now.add(const Duration(hours: 30)),
       );
       expect(rollback.kind, LicenseStateKind.tampered);
+
+      // Unknown plan key throws instead of silently defaulting to desktopOnly
+      expect(() => LicensePlan.fromKey('unknown_tier'), throwsFormatException);
+
+      // Signed token with non-empty unparseable expires_at is rejected as tampered
+      final badExpPayload = LicensePayload(
+        version: 1,
+        licenseKey: payload.licenseKey,
+        email: payload.email,
+        plan: payload.plan,
+        deviceId: payload.deviceId,
+        issuedAt: payload.issuedAt,
+        expiresAt: 'not-a-timestamp',
+      );
+      final badExpSig = await ed.sign(
+        utf8.encode(badExpPayload.toCanonicalJson()),
+        keyPair: keyPair,
+      );
+      final badExp = await LicenseVerifier.verifyOfflineToken(
+        token: LicenseToken(
+          payload: badExpPayload,
+          signatureB64: base64Encode(badExpSig.bytes),
+        ),
+        expectedDeviceId: 'DEV-AAA111',
+        publicKeyB64: pubB64,
+        nowUtc: now,
+      );
+      expect(badExp.kind, LicenseStateKind.tampered);
+      expect(badExp.canWrite, isFalse);
     },
   );
 

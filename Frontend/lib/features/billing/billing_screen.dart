@@ -846,8 +846,23 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
   }
 
   Future<void> _saveBill({required bool printAfter}) async {
-    final license = ref.read(licenseStatusProvider).asData?.value;
-    if (license != null && !license.canWrite) {
+    final LicenseStatus license;
+    try {
+      license = await ref.read(licenseStatusProvider.future);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: ShopBillColors.dangerInk,
+          content: Text(
+            'Could not verify license status. Open Settings -> Cloud Sync.',
+          ),
+        ),
+      );
+      return;
+    }
+    if (!mounted) return;
+    if (!license.canWrite) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           backgroundColor: ShopBillColors.dangerInk,

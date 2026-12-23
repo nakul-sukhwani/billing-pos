@@ -1201,7 +1201,22 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
+  Future<bool> _ensureCloudSyncAllowed() async {
+    try {
+      final license = await ref.read(licenseStatusProvider.future);
+      if (license.canUseCloudSync) return true;
+      _setStatus(
+        'Cloud Sync requires a Sync Pro license (or active 7-day trial).',
+      );
+      return false;
+    } catch (_) {
+      _setStatus('Could not verify license status for Cloud Sync.');
+      return false;
+    }
+  }
+
   Future<void> _connect({required bool isSignUp}) async {
+    if (!await _ensureCloudSyncAllowed()) return;
     final url = _urlCtrl.text.trim();
     final anon = _anonKeyCtrl.text.trim();
     final email = _emailCtrl.text.trim();
@@ -1241,6 +1256,7 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
   }
 
   Future<void> _syncNow() async {
+    if (!await _ensureCloudSyncAllowed()) return;
     final url = _urlCtrl.text.trim();
     final anon = _anonKeyCtrl.text.trim();
     var session = _session;
@@ -1308,7 +1324,7 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
     if (_loading) return const Center(child: CircularProgressIndicator());
     final connected = _session != null;
     final license = ref.watch(licenseStatusProvider).asData?.value;
-    final canSync = license?.canUseCloudSync ?? true;
+    final canSync = license?.canUseCloudSync ?? false;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -1345,7 +1361,7 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
               ),
             ),
           ),
-        if (!canSync)
+        if (license != null && !canSync)
           Container(
             margin: const EdgeInsets.only(bottom: 12),
             padding: const EdgeInsets.all(12),
@@ -1407,7 +1423,7 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
                     runSpacing: 8,
                     children: [
                       FilledButton.icon(
-                        onPressed: _busy ? null : _syncNow,
+                        onPressed: (_busy || !canSync) ? null : _syncNow,
                         icon: const Icon(Icons.sync, size: 18),
                         label: Text(_busy ? 'Syncing...' : 'Sync Now'),
                       ),
@@ -1458,12 +1474,16 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
             runSpacing: 8,
             children: [
               FilledButton.icon(
-                onPressed: _busy ? null : () => _connect(isSignUp: false),
+                onPressed: (_busy || !canSync)
+                    ? null
+                    : () => _connect(isSignUp: false),
                 icon: const Icon(Icons.login, size: 18),
                 label: Text(_busy ? 'Connecting...' : 'Sign In & Link'),
               ),
               OutlinedButton.icon(
-                onPressed: _busy ? null : () => _connect(isSignUp: true),
+                onPressed: (_busy || !canSync)
+                    ? null
+                    : () => _connect(isSignUp: true),
                 icon: const Icon(Icons.person_add_outlined, size: 18),
                 label: const Text('Create Account'),
               ),

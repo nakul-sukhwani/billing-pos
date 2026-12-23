@@ -27,7 +27,7 @@ enum LicensePlan {
 
   static LicensePlan fromKey(String raw) => LicensePlan.values.firstWhere(
     (p) => p.key == raw,
-    orElse: () => LicensePlan.desktopOnly,
+    orElse: () => throw FormatException('Unknown license plan: $raw'),
   );
 
   bool get canUseCloudSync =>
@@ -208,7 +208,16 @@ class LicenseVerifier {
     if (token.payload.expiresAt != null &&
         token.payload.expiresAt!.trim().isNotEmpty) {
       exp = DateTime.tryParse(token.payload.expiresAt!)?.toUtc();
-      if (exp != null && now.isAfter(exp)) {
+      if (exp == null) {
+        return LicenseStatus(
+          kind: LicenseStateKind.tampered,
+          plan: token.payload.plan,
+          licenseKeyMasked: token.payload.maskedKey,
+          email: token.payload.email,
+          message: 'Invalid license expiry timestamp.',
+        );
+      }
+      if (now.isAfter(exp)) {
         return LicenseStatus(
           kind: LicenseStateKind.expired,
           plan: token.payload.plan,
