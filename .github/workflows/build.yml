@@ -1,11 +1,15 @@
 name: Build ShopBill (Linux, Windows, Android)
 
 on:
+  workflow_dispatch:
   push:
     branches: [ main ]
     tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+
+permissions:
+  contents: write
 
 jobs:
   test-backend:
@@ -112,3 +116,15 @@ jobs:
         with:
           name: shopbill-android-apk
           path: Frontend/build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Publish direct APK download to GitHub Releases
+        if: matrix.target == 'android' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp Frontend/build/app/outputs/flutter-apk/app-release.apk ShopBill-android.apk
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest ShopBill-android.apk --clobber
+          else
+            gh release create latest ShopBill-android.apk --title "ShopBill Latest Android APK" --notes "Direct APK download for Android testing."
+          fi
