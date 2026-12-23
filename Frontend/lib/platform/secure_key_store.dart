@@ -1,6 +1,8 @@
 /// OS-secured database key and device ID storage via `flutter_secure_storage`.
 library;
 
+import 'dart:convert';
+
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shopbill_backend/shopbill_backend.dart';
 import 'package:uuid/uuid.dart';
@@ -12,7 +14,26 @@ class SecureKeyStore {
   final FlutterSecureStorage _storage;
   static const _dbKeySlot = 'shopbill_sqlite3mc_key_hex';
   static const _deviceIdSlot = 'shopbill_device_id';
+  static const _supabaseSessionSlot = 'shopbill_supabase_session';
   static const _uuid = Uuid();
+
+  Future<void> saveSupabaseSession(SupabaseSession session) => _storage.write(
+    key: _supabaseSessionSlot,
+    value: jsonEncode(session.toJson()),
+  );
+
+  Future<SupabaseSession?> readSupabaseSession() async {
+    final raw = await _storage.read(key: _supabaseSessionSlot);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      return SupabaseSession.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> clearSupabaseSession() =>
+      _storage.delete(key: _supabaseSessionSlot);
 
   Future<String> getOrCreateDbKeyHex({bool dbAlreadyExists = false}) async {
     final existing = await _storage.read(key: _dbKeySlot);

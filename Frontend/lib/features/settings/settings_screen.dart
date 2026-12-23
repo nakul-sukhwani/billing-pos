@@ -12,6 +12,7 @@ import 'package:shopbill_backend/shopbill_backend.dart';
 import '../../core/i18n/strings.dart';
 import '../../core/theme/app_theme.dart';
 import '../../platform/invoice_pdf_renderer.dart';
+import '../../platform/secure_key_store.dart';
 import '../../state/app_providers.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
@@ -670,7 +671,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (_loading) return const Center(child: CircularProgressIndicator());
 
     return DefaultTabController(
-      length: 5,
+      length: 6,
       child: Column(
         children: [
           Container(
@@ -683,6 +684,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const Tab(text: 'Sequences'),
                 Tab(text: s.t('storage_backup')),
                 Tab(text: s.t('users')),
+                const Tab(text: 'Cloud Sync'),
               ],
             ),
           ),
@@ -1107,11 +1109,322 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     ),
                   ],
                 ),
+
+                // 6. Optional Cloud Sync (Supabase Free Tier)
+                _CloudSyncTab(
+                  env: widget.env,
+                  shopId: _shop?.id ?? widget.user.shopId,
+                  isAdmin: isAdmin,
+                  onSynced: () {
+                    ref.read(dataRevisionProvider.notifier).bump();
+                    _load();
+                  },
+                ),
               ],
             ),
           ),
         ],
       ),
+    );
+  }
+}
+
+class _CloudSyncTab extends StatefulWidget {
+  const _CloudSyncTab({
+    required this.env,
+    required this.shopId,
+    required this.isAdmin,
+    required this.onSynced,
+  });
+
+  final AppEnv env;
+  final String shopId;
+  final bool isAdmin;
+  final VoidCallback onSynced;
+
+  @override
+  State<_CloudSyncTab> createState() => _CloudSyncTabState();
+}
+
+class _CloudSyncTabState extends State<_CloudSyncTab> {
+  final _keyStore = SecureKeyStore();
+  final _urlCtrl = TextEditingController();
+  final _anonKeyCtrl = TextEditingController();
+  final _emailCtrl = TextEditingController();
+  final _passwordCtrl = TextEditingController();
+
+  SupabaseSession? _session;
+  String? _lastSyncedAt;
+  String? _linkedShopId;
+  String? _statusMsg;
+  bool _busy = false;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadState();
+  }
+
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    _anonKeyCtrl.dispose();
+    _emailCtrl.dispose();
+    _passwordCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadState() async {
+    final url = await widget.env.store.getSetting('supabase_url') ?? '';
+    final anon = await widget.env.store.getSetting('supabase_anon_key') ?? '';
+    final email = await widget.env.store.getSetting('supabase_email') ?? '';
+    final last = await widget.env.store.getSetting('sync_last_at');
+    final linked = await widget.env.store.getSetting('sync_shop_id');
+    final session = await _keyStore.readSupabaseSession();
+    if (!mounted) return;
+    setState(() {
+      _urlCtrl.text = url;
+      _anonKeyCtrl.text = anon;
+      _emailCtrl.text = email;
+      _lastSyncedAt = last;
+      _linkedShopId = linked;
+      _session = session;
+      _loading = false;
+    });
+  }
+
+  void _setStatus(String msg) {
+    if (!mounted) return;
+    setState(() => _statusMsg = msg);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _connect({required bool isSignUp}) async {
+    final url = _urlCtrl.text.trim();
+    final anon = _anonKeyCtrl.text.trim();
+    final email = _emailCtrl.text.trim();
+    final pwd = _passwordCtrl.text;
+    if (url.isEmpty || anon.isEmpty || email.isEmpty || pwd.isEmpty) {
+      _setStatus('Fill Project URL, Anon Key, Email, and Password.');
+      return;
+    }
+    setState(() => _busy = true);
+    final svc = SupabaseSyncService(projectUrl: url, anonKey: anon);
+    try {
+      final session = isSignUp
+          ? await svc.signUp(email: email, password: pwd)
+          : await svc.signIn(email: email, password: pwd);
+      final shopId = await svc.ensureShopMembership(
+        session: session,
+        localShopId: widget.shopId,
+      );
+      await widget.env.store.setSetting('supabase_url', url);
+      await widget.env.store.setSetting('supabase_anon_key', anon);
+      await widget.env.store.setSetting('supabase_email', session.email);
+      await widget.env.store.setSetting('sync_shop_id', shopId);
+      await _keyStore.saveSupabaseSession(session);
+      if (!mounted) return;
+      setState(() {
+        _session = session;
+        _linkedShopId = shopId;
+        _passwordCtrl.clear();
+      });
+      _setStatus('Connected to Supabase as ${session.email}.');
+    } catch (e) {
+      _setStatus('Cloud connect failed: $e');
+    } finally {
+      svc.close();
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _syncNow() async {
+    final url = _urlCtrl.text.trim();
+    final anon = _anonKeyCtrl.text.trim();
+    var session = _session;
+    if (session == null || url.isEmpty || anon.isEmpty) {
+      _setStatus('Sign in to Supabase first.');
+      return;
+    }
+    setState(() => _busy = true);
+    final svc = SupabaseSyncService(projectUrl: url, anonKey: anon);
+    try {
+      SyncReport report;
+      try {
+        report = await svc.syncNow(
+          db: widget.env.store.db,
+          session: session,
+          localShopId: widget.shopId,
+          lastSyncedAt: _lastSyncedAt,
+        );
+      } on SyncException {
+        if (session.refreshToken.isEmpty) rethrow;
+        session = await svc.refreshSession(session);
+        await _keyStore.saveSupabaseSession(session);
+        report = await svc.syncNow(
+          db: widget.env.store.db,
+          session: session,
+          localShopId: widget.shopId,
+          lastSyncedAt: _lastSyncedAt,
+        );
+      }
+      await widget.env.store.setSetting('sync_last_at', report.syncedAt);
+      await widget.env.store.setSetting('sync_shop_id', report.shopId);
+      if (!mounted) return;
+      setState(() {
+        _session = session;
+        _lastSyncedAt = report.syncedAt;
+        _linkedShopId = report.shopId;
+      });
+      widget.onSynced();
+      _setStatus(
+        'Synced! Pushed ${report.pushedCount} · Pulled ${report.pulledCount} row(s).',
+      );
+    } catch (e) {
+      _setStatus('Sync failed: $e');
+    } finally {
+      svc.close();
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _disconnect() async {
+    await _keyStore.clearSupabaseSession();
+    await widget.env.store.setSetting('sync_last_at', '');
+    await widget.env.store.setSetting('sync_shop_id', '');
+    if (!mounted) return;
+    setState(() {
+      _session = null;
+      _lastSyncedAt = null;
+      _linkedShopId = null;
+    });
+    _setStatus('Disconnected. Local offline billing continues unaffected.');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    final connected = _session != null;
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: ShopBillColors.subtleRow,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: ShopBillColors.ledgerBorder),
+          ),
+          child: const Text(
+            'Optional Desktop <-> Android sync using your free Supabase project.\n'
+            'Local encrypted SQLite is always primary — billing works 100% offline. '
+            'Run database/supabase_sync_schema.sql in Supabase SQL Editor once before connecting.',
+            style: TextStyle(fontSize: 13, color: ShopBillColors.ink),
+          ),
+        ),
+        const SizedBox(height: 12),
+        if (connected)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Connected: ${_session!.email}',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      color: ShopBillColors.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text('Shop ID: ${_linkedShopId ?? widget.shopId}'),
+                  Text(
+                    'Last synced: ${(_lastSyncedAt == null || _lastSyncedAt!.isEmpty) ? 'Never' : _lastSyncedAt}',
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Tip: Set unique invoice prefixes (e.g. PC on desktop, MB on phone) in Sequences tab.',
+                    style: TextStyle(fontSize: 12, color: ShopBillColors.muted),
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: _busy ? null : _syncNow,
+                        icon: const Icon(Icons.sync, size: 18),
+                        label: Text(_busy ? 'Syncing...' : 'Sync Now'),
+                      ),
+                      if (widget.isAdmin)
+                        OutlinedButton.icon(
+                          onPressed: _busy ? null : _disconnect,
+                          icon: const Icon(Icons.link_off, size: 18),
+                          label: const Text('Disconnect'),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          )
+        else ...[
+          TextField(
+            controller: _urlCtrl,
+            decoration: const InputDecoration(
+              labelText: 'Supabase Project URL',
+              hintText: 'https://xxxx.supabase.co',
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _anonKeyCtrl,
+            decoration: const InputDecoration(
+              labelText: 'Supabase Anon Public Key',
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _emailCtrl,
+            keyboardType: TextInputType.emailAddress,
+            decoration: const InputDecoration(
+              labelText: 'Email (same ID on PC & Mobile)',
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _passwordCtrl,
+            obscureText: true,
+            decoration: const InputDecoration(labelText: 'Password'),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.icon(
+                onPressed: _busy ? null : () => _connect(isSignUp: false),
+                icon: const Icon(Icons.login, size: 18),
+                label: Text(_busy ? 'Connecting...' : 'Sign In & Link'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : () => _connect(isSignUp: true),
+                icon: const Icon(Icons.person_add_outlined, size: 18),
+                label: const Text('Create Account'),
+              ),
+            ],
+          ),
+        ],
+        if (_statusMsg != null) ...[
+          const SizedBox(height: 12),
+          Text(
+            _statusMsg!,
+            style: const TextStyle(fontSize: 12.5, color: ShopBillColors.muted),
+          ),
+        ],
+      ],
     );
   }
 }
