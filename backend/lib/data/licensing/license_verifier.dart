@@ -13,6 +13,11 @@ const String kShopBillLicensePublicKeyB64 =
 /// Default Supabase project URL for licensing & optional Cloud Sync.
 const String kDefaultSupabaseUrl = 'https://qapfkhuxrmlqydmhlrbe.supabase.co';
 
+/// Optional build-time public/anon key passed via `--dart-define=SUPABASE_ANON_KEY=...`.
+const String kDefaultSupabaseAnonKey = String.fromEnvironment(
+  'SUPABASE_ANON_KEY',
+);
+
 const int kTrialDays = 7;
 
 enum LicensePlan {
@@ -88,6 +93,48 @@ class LicensePayload {
     if (licenseKey.length <= 4) return licenseKey;
     return '${licenseKey.substring(0, 3)}••••${licenseKey.substring(licenseKey.length - 4)}';
   }
+}
+
+/// Optional company profile carried by a Serial + Activation Key license.
+/// Sent outside the signed payload and used to pre-fill local `shops` settings.
+class LicenseCompanyProfile {
+  const LicenseCompanyProfile({
+    this.name = '',
+    this.ownerName = '',
+    this.phone = '',
+    this.email = '',
+    this.address = '',
+    this.stateCode = '',
+    this.gstin = '',
+  });
+
+  final String name;
+  final String ownerName;
+  final String phone;
+  final String email;
+  final String address;
+  final String stateCode;
+  final String gstin;
+
+  bool get isEmpty =>
+      name.isEmpty &&
+      ownerName.isEmpty &&
+      phone.isEmpty &&
+      email.isEmpty &&
+      address.isEmpty &&
+      stateCode.isEmpty &&
+      gstin.isEmpty;
+
+  factory LicenseCompanyProfile.fromJson(Map<String, dynamic> j) =>
+      LicenseCompanyProfile(
+        name: ((j['name'] as String?) ?? '').trim(),
+        ownerName: ((j['owner_name'] as String?) ?? '').trim(),
+        phone: ((j['phone'] as String?) ?? '').trim(),
+        email: ((j['email'] as String?) ?? '').trim(),
+        address: ((j['address'] as String?) ?? '').trim(),
+        stateCode: ((j['state_code'] as String?) ?? '').trim(),
+        gstin: ((j['gstin'] as String?) ?? '').trim().toUpperCase(),
+      );
 }
 
 class LicenseToken {

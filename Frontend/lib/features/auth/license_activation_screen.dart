@@ -32,11 +32,14 @@ class LicenseActivationScreen extends ConsumerStatefulWidget {
 class _LicenseActivationScreenState
     extends ConsumerState<LicenseActivationScreen> {
   final _keyStore = SecureKeyStore();
+  final _serialKeyCtrl = TextEditingController();
+  final _activationKeyCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _otpCtrl = TextEditingController();
   final _licenseKeyCtrl = TextEditingController();
   final _anonKeyCtrl = TextEditingController();
 
+  bool _useKeyPair = true;
   SupabaseSession? _session;
   List<LicenseDeviceInfo> _limitDevices = const [];
   bool _otpSent = false;
@@ -52,6 +55,8 @@ class _LicenseActivationScreenState
 
   @override
   void dispose() {
+    _serialKeyCtrl.dispose();
+    _activationKeyCtrl.dispose();
     _emailCtrl.dispose();
     _otpCtrl.dispose();
     _licenseKeyCtrl.dispose();
@@ -65,11 +70,17 @@ class _LicenseActivationScreenState
     final session = await _keyStore.readSupabaseSession();
     if (!mounted) return;
     setState(() {
-      _anonKeyCtrl.text = savedAnon ?? '';
+      _anonKeyCtrl.text = kDefaultSupabaseAnonKey.isNotEmpty
+          ? kDefaultSupabaseAnonKey
+          : (savedAnon ?? '');
       _emailCtrl.text = savedEmail ?? (session?.email ?? '');
       _session = session;
     });
   }
+
+  String _anonKey() => kDefaultSupabaseAnonKey.isNotEmpty
+      ? kDefaultSupabaseAnonKey
+      : _anonKeyCtrl.text.trim();
 
   String _platformName() {
     if (Platform.isAndroid) return 'android';
@@ -84,8 +95,104 @@ class _LicenseActivationScreenState
         : kDefaultSupabaseUrl;
   }
 
+  Future<void> _activateWithKeyPair() async {
+    final anon = _anonKey();
+    final serial = _serialKeyCtrl.text.trim().toUpperCase();
+    final activation = _activationKeyCtrl.text.trim().toUpperCase();
+    if (anon.isEmpty) {
+      setState(() => _error = 'Enter your Supabase Anon Public Key.');
+      return;
+    }
+    if (serial.isEmpty || activation.isEmpty) {
+      setState(() => _error = 'Enter both Serial Key and Activation Key.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+      _status = null;
+      _limitDevices = const [];
+    });
+    final svc = LicenseService(projectUrl: await _projectUrl(), anonKey: anon);
+    try {
+      final result = await svc.activateWithKeys(
+        serialKey: serial,
+        activationKey: activation,
+        deviceId: widget.env.deviceId,
+        platform: _platformName(),
+        deviceLabel: Platform.localHostname,
+      );
+      final token = result.token;
+      final now = DateTime.now().toUtc();
+      final verified = await LicenseVerifier.verifyOfflineToken(
+        token: token,
+        expectedDeviceId: widget.env.deviceId,
+        nowUtc: now,
+      );
+      if (!verified.canWrite) {
+        if (mounted) setState(() => _error = verified.message);
+        return;
+      }
+      if (kDefaultSupabaseAnonKey.isEmpty) {
+        await widget.env.store.setSetting('supabase_anon_key', anon);
+      }
+      await _keyStore.saveLicenseToken(token);
+      await _keyStore.writeLastSeenUtc(now);
+      ref.invalidate(licenseStatusProvider);
+
+      var appliedProfile = false;
+      final profile = result.companyProfile;
+      if (profile != null) {
+        final actor = ref.read(currentUserProvider);
+        if (actor != null && actor.role == UserRole.admin) {
+          final current = await widget.env.store.getShop();
+          await widget.env.store.updateShop(
+            actor: actor,
+            shop: current.copyWith(
+              name: profile.name.isNotEmpty ? profile.name : null,
+              ownerName: profile.ownerName.isNotEmpty
+                  ? profile.ownerName
+                  : null,
+              phone: profile.phone.isNotEmpty ? profile.phone : null,
+              email: profile.email.isNotEmpty ? profile.email : null,
+              address: profile.address.isNotEmpty ? profile.address : null,
+              stateCode: profile.stateCode.isNotEmpty
+                  ? profile.stateCode
+                  : null,
+              gstin: profile.gstin.isNotEmpty ? profile.gstin : null,
+            ),
+          );
+          ref.read(dataRevisionProvider.notifier).bump();
+          appliedProfile = true;
+        }
+      }
+
+      if (!mounted) return;
+      final note = appliedProfile
+          ? ' Company settings applied.'
+          : (profile != null
+                ? ' Sign in as Admin to apply company settings.'
+                : '');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('License activated: ${token.payload.plan.label}.$note'),
+        ),
+      );
+      if (widget.onCompleted != null) {
+        widget.onCompleted!();
+      } else if (Navigator.canPop(context)) {
+        Navigator.pop(context);
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      svc.close();
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _sendOtp() async {
-    final anon = _anonKeyCtrl.text.trim();
+    final anon = _anonKey();
     final email = _emailCtrl.text.trim();
     if (anon.isEmpty || email.isEmpty) {
       setState(() => _error = 'Enter your Supabase Anon Key and Email.');
@@ -117,7 +224,7 @@ class _LicenseActivationScreenState
   Future<void> _verifyOtp() async {
     final svc = LicenseService(
       projectUrl: await _projectUrl(),
-      anonKey: _anonKeyCtrl.text.trim(),
+      anonKey: _anonKey(),
     );
     setState(() {
       _busy = true;
@@ -173,7 +280,7 @@ class _LicenseActivationScreenState
     });
     final svc = LicenseService(
       projectUrl: await _projectUrl(),
-      anonKey: _anonKeyCtrl.text.trim(),
+      anonKey: _anonKey(),
     );
     try {
       final token = transferFromDeviceId == null
@@ -255,15 +362,91 @@ class _LicenseActivationScreenState
                       ),
                     ),
                     const SizedBox(height: 16),
-                    if (_session == null) ...[
+                    SegmentedButton<bool>(
+                      segments: const [
+                        ButtonSegment<bool>(
+                          value: true,
+                          label: Text('Serial + Activation Key'),
+                          icon: Icon(Icons.key, size: 16),
+                        ),
+                        ButtonSegment<bool>(
+                          value: false,
+                          label: Text('Email OTP'),
+                          icon: Icon(Icons.email_outlined, size: 16),
+                        ),
+                      ],
+                      selected: {_useKeyPair},
+                      onSelectionChanged: _busy
+                          ? null
+                          : (s) => setState(() {
+                              _useKeyPair = s.first;
+                              _error = null;
+                              _status = null;
+                            }),
+                    ),
+                    const SizedBox(height: 16),
+                    if (_useKeyPair) ...[
+                      if (kDefaultSupabaseAnonKey.isEmpty) ...[
+                        TextField(
+                          controller: _anonKeyCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Supabase Anon Public Key',
+                            isDense: true,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                      ],
                       TextField(
-                        controller: _anonKeyCtrl,
+                        controller: _serialKeyCtrl,
+                        textCapitalization: TextCapitalization.characters,
                         decoration: const InputDecoration(
-                          labelText: 'Supabase Anon Public Key',
+                          labelText: 'Serial Key',
+                          hintText: 'SB-SER-XXXX-XXXX',
                           isDense: true,
                         ),
                       ),
                       const SizedBox(height: 10),
+                      TextField(
+                        controller: _activationKeyCtrl,
+                        textCapitalization: TextCapitalization.characters,
+                        decoration: const InputDecoration(
+                          labelText: 'Activation Key',
+                          hintText: 'SB-ACT-XXXX-XXXX',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      FilledButton.icon(
+                        onPressed: _busy ? null : _activateWithKeyPair,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: ShopBillColors.sidebar,
+                        ),
+                        icon: const Icon(Icons.verified_outlined, size: 18),
+                        label: Text(
+                          _busy
+                              ? 'Verifying...'
+                              : 'Verify & Activate Permanently',
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      const Text(
+                        'Both keys are verified once and pre-fill your company settings (editable in Settings). Daily billing stays 100% offline.',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: ShopBillColors.muted,
+                        ),
+                      ),
+                    ] else if (_session == null) ...[
+                      if (kDefaultSupabaseAnonKey.isEmpty) ...[
+                        TextField(
+                          controller: _anonKeyCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Supabase Anon Public Key',
+                            isDense: true,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                      ],
                       TextField(
                         controller: _emailCtrl,
                         keyboardType: TextInputType.emailAddress,

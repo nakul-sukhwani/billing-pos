@@ -236,4 +236,113 @@ void main() {
       }
     },
   );
+
+  test(
+    'LicenseService.activateWithKeys verifies both keys without Bearer JWT and rejects wrong/reused keys',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        final auth = req.headers.value('authorization');
+        expect(auth, isNull);
+        final body =
+            jsonDecode(await utf8.decodeStream(req)) as Map<String, dynamic>;
+        expect(body['action'], 'activate_key');
+        req.response.headers.contentType = ContentType.json;
+
+        if (body['license_key'] != 'SB-SER-1001' ||
+            body['activation_key'] != 'SB-ACT-2002') {
+          req.response.statusCode = 403;
+          req.response.write(
+            jsonEncode({'error': 'Invalid serial or activation key.'}),
+          );
+        } else if (body['device_id'] == 'DEV-OTHER') {
+          req.response.statusCode = 409;
+          req.response.write(
+            jsonEncode({
+              'error':
+                  'This license is permanently allocated to another device.',
+            }),
+          );
+        } else {
+          req.response.write(
+            jsonEncode({
+              'payload': {
+                'v': 1,
+                'license_key': body['license_key'],
+                'email': '',
+                'plan': 'desktop_only',
+                'device_id': body['device_id'],
+                'issued_at': '2026-12-23T12:00:00.000Z',
+                'expires_at': null,
+              },
+              'sig': 'c2ln',
+              'company_profile': {
+                'name': 'Sharma Traders',
+                'owner_name': 'Rajesh Sharma',
+                'phone': '9876543210',
+                'email': 'owner@sharma.test',
+                'address': '12 Main Market',
+                'state_code': '09',
+                'gstin': '09abcde1234f1z5',
+              },
+            }),
+          );
+        }
+        await req.response.close();
+      });
+
+      final svc = LicenseService(
+        projectUrl: 'http://127.0.0.1:${server.port}',
+        anonKey: 'anon-test',
+      );
+      try {
+        expect(
+          () => svc.activateWithKeys(
+            serialKey: 'SB-SER-1001',
+            activationKey: '',
+            deviceId: 'DEV-1',
+            platform: 'linux',
+          ),
+          throwsArgumentError,
+        );
+
+        await expectLater(
+          svc.activateWithKeys(
+            serialKey: 'SB-SER-1001',
+            activationKey: 'WRONG-KEY',
+            deviceId: 'DEV-1',
+            platform: 'linux',
+          ),
+          throwsA(isA<SyncException>()),
+        );
+
+        final res = await svc.activateWithKeys(
+          serialKey: ' sb-ser-1001 ',
+          activationKey: ' sb-act-2002 ',
+          deviceId: 'DEV-1',
+          platform: 'linux',
+        );
+        expect(res.token.payload.licenseKey, 'SB-SER-1001');
+        expect(res.token.payload.deviceId, 'DEV-1');
+        expect(res.companyProfile, isNotNull);
+        expect(res.companyProfile!.name, 'Sharma Traders');
+        expect(res.companyProfile!.ownerName, 'Rajesh Sharma');
+        expect(res.companyProfile!.gstin, '09ABCDE1234F1Z5');
+        expect(res.companyProfile!.stateCode, '09');
+
+        await expectLater(
+          svc.activateWithKeys(
+            serialKey: 'SB-SER-1001',
+            activationKey: 'SB-ACT-2002',
+            deviceId: 'DEV-OTHER',
+            platform: 'linux',
+          ),
+          throwsA(isA<DeviceLimitException>()),
+        );
+      } finally {
+        svc.close();
+        await server.close(force: true);
+      }
+    },
+  );
 }

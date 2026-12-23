@@ -116,6 +116,42 @@ class LicenseService {
     );
   }
 
+  /// Verifies both [serialKey] and [activationKey] on the server and binds
+  /// the license to [deviceId] within `max_devices` (no Email OTP / SMTP).
+  /// Also returns optional [companyProfile] carried by that license key pair.
+  Future<({LicenseToken token, LicenseCompanyProfile? companyProfile})>
+  activateWithKeys({
+    required String serialKey,
+    required String activationKey,
+    required String deviceId,
+    required String platform,
+    String deviceLabel = '',
+  }) async {
+    final serial = serialKey.trim().toUpperCase();
+    final activation = activationKey.trim().toUpperCase();
+    if (serial.isEmpty || activation.isEmpty) {
+      throw ArgumentError('Both Serial Key and Activation Key are required.');
+    }
+    final decoded = await _callActivateRaw(
+      body: {
+        'action': 'activate_key',
+        'license_key': serial,
+        'activation_key': activation,
+        'device_id': deviceId,
+        'platform': platform,
+        'device_label': deviceLabel,
+      },
+    );
+    final rawProfile = decoded['company_profile'];
+    final profile = rawProfile is Map<String, dynamic>
+        ? LicenseCompanyProfile.fromJson(rawProfile)
+        : null;
+    return (
+      token: LicenseToken.fromJson(decoded),
+      companyProfile: (profile == null || profile.isEmpty) ? null : profile,
+    );
+  }
+
   /// Activates [licenseKey] on [deviceId]. Throws [DeviceLimitException] on HTTP 409.
   Future<LicenseToken> activateLicense({
     required SupabaseSession session,
@@ -155,13 +191,20 @@ class LicenseService {
   );
 
   Future<LicenseToken> _callActivateFn({
-    required SupabaseSession session,
+    SupabaseSession? session,
+    required Map<String, dynamic> body,
+  }) async => LicenseToken.fromJson(
+    await _callActivateRaw(session: session, body: body),
+  );
+
+  Future<Map<String, dynamic>> _callActivateRaw({
+    SupabaseSession? session,
     required Map<String, dynamic> body,
   }) async {
     final res = await _rawRequest(
       method: 'POST',
       path: '/functions/v1/activate-license',
-      bearerToken: session.accessToken,
+      bearerToken: session?.accessToken,
       body: body,
     );
     final decoded = res.body.trim().isEmpty
@@ -185,6 +228,6 @@ class LicenseService {
             'Activation failed (${res.status}): ${res.body}',
       );
     }
-    return LicenseToken.fromJson(decoded);
+    return decoded;
   }
 }

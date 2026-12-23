@@ -14,6 +14,8 @@
 create table if not exists public.licenses (
   id uuid primary key default gen_random_uuid(),
   license_key text not null unique,
+  activation_key_hash text,
+  company_profile jsonb not null default '{}'::jsonb,
   owner_email text,
   plan text not null check (plan in ('desktop_only', 'mobile_only', 'sync_pro')),
   max_devices integer not null default 1 check (max_devices >= 1),
@@ -23,6 +25,10 @@ create table if not exists public.licenses (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+-- Safe upgrade for existing installs created before these columns existed.
+alter table public.licenses add column if not exists activation_key_hash text;
+alter table public.licenses add column if not exists company_profile jsonb not null default '{}'::jsonb;
 
 create table if not exists public.license_devices (
   id uuid primary key default gen_random_uuid(),
@@ -55,6 +61,28 @@ create policy "licenses_select_own"
   on public.licenses for select
   using (owner_email is not null and lower(owner_email) = lower(auth.jwt() ->> 'email'));
 
--- Example: issue a new license (run in SQL Editor, then send key to buyer):
+-- Example: issue a Serial + Activation Key pair carrying company settings (no SMTP / OTP needed):
+-- create extension if not exists pgcrypto;
+-- insert into public.licenses (
+--   license_key, activation_key_hash, company_profile, plan, max_devices, expires_at, notes
+-- ) values (
+--   'SB-SER-1001-XXXX',
+--   encode(digest(upper('SB-ACT-1001-YYYY'), 'sha256'), 'hex'),
+--   jsonb_build_object(
+--     'name', 'Sharma Traders',
+--     'owner_name', 'Rajesh Sharma',
+--     'gstin', '09ABCDE1234F1Z5',
+--     'address', '12 Main Market, Lucknow',
+--     'phone', '9876543210',
+--     'email', 'owner@sharmatraders.in',
+--     'state_code', '09'
+--   ),
+--   'desktop_only',
+--   1,
+--   now() + interval '365 days',
+--   'Pilot shop'
+-- );
+--
+-- Example: issue an Email OTP license (no activation key):
 -- insert into public.licenses (license_key, plan, max_devices, expires_at, notes)
 -- values ('SB-TEST-0001', 'sync_pro', 2, now() + interval '365 days', 'Pilot shop');

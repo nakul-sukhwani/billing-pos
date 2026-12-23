@@ -34,6 +34,20 @@ function bytesToB64(bytes: Uint8Array): string {
   return btoa(s);
 }
 
+async function sha256Hex(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 async function signCanonicalPayload(payload: Record<string, unknown>, seedB64: string): Promise<string> {
   const seed = b64ToBytes(seedB64);
   if (seed.length !== 32) throw new Error("ED25519_PRIVATE_KEY_B64 must be 32 raw bytes");
@@ -58,39 +72,45 @@ async function signCanonicalPayload(payload: Record<string, unknown>, seedB64: s
 Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
-  const authHeader = req.headers.get("Authorization") ?? "";
-  if (!authHeader.startsWith("Bearer ")) return json({ error: "Missing auth token" }, 401);
-
   const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
   const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
   const privSeedB64 = Deno.env.get("ED25519_PRIVATE_KEY_B64");
   if (!privSeedB64) return json({ error: "Server signing key not configured" }, 500);
 
-  // Verify caller identity from their Supabase Auth JWT
-  const userClient = createClient(supabaseUrl, anonKey, {
-    global: { headers: { Authorization: authHeader } },
-  });
-  const { data: userRes, error: userErr } = await userClient.auth.getUser();
-  if (userErr || !userRes.user?.email) {
-    return json({ error: "Invalid or expired email verification session" }, 401);
-  }
-  const callerEmail = userRes.user.email.toLowerCase();
-
   const body = await req.json().catch(() => ({}));
   const action = String(body.action ?? "activate");
-  if (action !== "activate" && action !== "transfer") {
+  if (action !== "activate" && action !== "transfer" && action !== "activate_key") {
     return json({ error: "Invalid action" }, 400);
   }
+
   const licenseKey = String(body.license_key ?? "").trim().toUpperCase();
+  const activationKey = String(body.activation_key ?? "").trim().toUpperCase();
   const deviceId = String(body.device_id ?? "").trim();
   const platform = String(body.platform ?? "android").trim().toLowerCase();
   const deviceLabel = String(body.device_label ?? "").trim();
   const oldDeviceId = String(body.old_device_id ?? "").trim();
 
   if (!licenseKey || !deviceId) return json({ error: "license_key and device_id required" }, 400);
+  if (action === "activate_key" && !activationKey) {
+    return json({ error: "activation_key required" }, 400);
+  }
   if (!["linux", "windows", "android"].includes(platform)) {
     return json({ error: "Invalid platform" }, 400);
+  }
+
+  let callerEmail = "";
+  if (action !== "activate_key") {
+    const authHeader = req.headers.get("Authorization") ?? "";
+    if (!authHeader.startsWith("Bearer ")) return json({ error: "Missing auth token" }, 401);
+    const userClient = createClient(supabaseUrl, anonKey, {
+      global: { headers: { Authorization: authHeader } },
+    });
+    const { data: userRes, error: userErr } = await userClient.auth.getUser();
+    if (userErr || !userRes.user?.email) {
+      return json({ error: "Invalid or expired email verification session" }, 401);
+    }
+    callerEmail = userRes.user.email.toLowerCase();
   }
 
   const admin = createClient(supabaseUrl, serviceKey);
@@ -101,7 +121,22 @@ Deno.serve(async (req) => {
     .maybeSingle();
 
   if (licErr) return json({ error: "Failed to load license" }, 500);
-  if (!lic) return json({ error: "License key not found" }, 404);
+  if (!lic) {
+    return action === "activate_key"
+      ? json({ error: "Invalid serial or activation key." }, 403)
+      : json({ error: "License key not found" }, 404);
+  }
+
+  if (action === "activate_key") {
+    // shortcut: relies on high-entropy keys (no DB rate limit table yet); add per-IP throttling if abused.
+    const expectedHash = String(lic.activation_key_hash ?? "").trim().toLowerCase();
+    const gotHash = await sha256Hex(activationKey);
+    if (!expectedHash || !timingSafeEqualHex(expectedHash, gotHash)) {
+      return json({ error: "Invalid serial or activation key." }, 403);
+    }
+    callerEmail = String(lic.owner_email ?? "").toLowerCase();
+  }
+
   if (lic.status !== "active") return json({ error: `License is ${lic.status}` }, 403);
   if (lic.expires_at && new Date(lic.expires_at).getTime() < Date.now()) {
     return json({ error: "License has expired" }, 403);
@@ -113,29 +148,31 @@ Deno.serve(async (req) => {
     return json({ error: "Mobile Only license cannot be activated on desktop." }, 403);
   }
 
-  // Atomically claim owner_email on first activation to prevent concurrent overwrite.
-  if (!lic.owner_email) {
-    const { data: claimed, error: claimErr } = await admin
-      .from("licenses")
-      .update({ owner_email: callerEmail, updated_at: new Date().toISOString() })
-      .eq("id", lic.id)
-      .is("owner_email", null)
-      .select("owner_email")
-      .maybeSingle();
-    if (claimErr) return json({ error: "Failed to claim license" }, 500);
-    if (!claimed) {
-      const { data: reloaded, error: reloadErr } = await admin
+  // Atomically claim owner_email on first Email OTP activation to prevent concurrent overwrite.
+  if (action !== "activate_key") {
+    if (!lic.owner_email) {
+      const { data: claimed, error: claimErr } = await admin
         .from("licenses")
-        .select("owner_email")
+        .update({ owner_email: callerEmail, updated_at: new Date().toISOString() })
         .eq("id", lic.id)
+        .is("owner_email", null)
+        .select("owner_email")
         .maybeSingle();
-      if (reloadErr) return json({ error: "Failed to verify license owner" }, 500);
-      if (String(reloaded?.owner_email ?? "").toLowerCase() !== callerEmail) {
-        return json({ error: "This license key is registered to another email." }, 403);
+      if (claimErr) return json({ error: "Failed to claim license" }, 500);
+      if (!claimed) {
+        const { data: reloaded, error: reloadErr } = await admin
+          .from("licenses")
+          .select("owner_email")
+          .eq("id", lic.id)
+          .maybeSingle();
+        if (reloadErr) return json({ error: "Failed to verify license owner" }, 500);
+        if (String(reloaded?.owner_email ?? "").toLowerCase() !== callerEmail) {
+          return json({ error: "This license key is registered to another email." }, 403);
+        }
       }
+    } else if (String(lic.owner_email).toLowerCase() !== callerEmail) {
+      return json({ error: "This license key is registered to another email." }, 403);
     }
-  } else if (String(lic.owner_email).toLowerCase() !== callerEmail) {
-    return json({ error: "This license key is registered to another email." }, 403);
   }
 
   const { data: devices, error: devErr } = await admin
@@ -204,22 +241,26 @@ Deno.serve(async (req) => {
     if (afterErr) return json({ error: "Failed to verify device count" }, 500);
     if ((afterCount ?? 0) > lic.max_devices) {
       await admin.from("license_devices").delete().eq("license_id", lic.id).eq("device_id", deviceId);
-      return json(
+      return action === "activate_key"
+        ? json({ error: "This license is permanently allocated to another device." }, 409)
+        : json(
+          {
+            error: `License is already active on ${lic.max_devices}/${lic.max_devices} device(s).`,
+            devices: existing,
+          },
+          409,
+        );
+    }
+  } else {
+    return action === "activate_key"
+      ? json({ error: "This license is permanently allocated to another device." }, 409)
+      : json(
         {
-          error: `License is already active on ${lic.max_devices}/${lic.max_devices} device(s).`,
+          error: `License is already active on ${existing.length}/${lic.max_devices} device(s).`,
           devices: existing,
         },
         409,
       );
-    }
-  } else {
-    return json(
-      {
-        error: `License is already active on ${existing.length}/${lic.max_devices} device(s).`,
-        devices: existing,
-      },
-      409,
-    );
   }
 
   const payload = {
@@ -232,5 +273,9 @@ Deno.serve(async (req) => {
     expires_at: lic.expires_at ?? null,
   };
   const sig = await signCanonicalPayload(payload, privSeedB64);
-  return json({ payload, sig });
+  const companyProfile =
+    lic.company_profile && typeof lic.company_profile === "object"
+      ? lic.company_profile
+      : null;
+  return json({ payload, sig, company_profile: companyProfile });
 });
