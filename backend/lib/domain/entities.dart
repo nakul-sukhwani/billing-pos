@@ -396,28 +396,72 @@ class Invoice {
   final List<InvoiceItem> items;
 }
 
+class InvoicePaymentDraft {
+  const InvoicePaymentDraft({
+    required this.paymentDate,
+    required this.method,
+    required this.amountPaise,
+    this.referenceNo = '',
+  });
+
+  final String paymentDate;
+  final PaymentMethod method;
+  final int amountPaise;
+  final String referenceNo;
+}
+
 class CartLineDraft {
   const CartLineDraft({
     required this.product,
     required this.qtyMilli,
     this.discountType = DiscountType.amount,
     this.discountValue = 0,
+    this.tag = '',
+    this.description = '',
+    this.unitPricePaiseOverride,
+    this.gstRateBpsOverride,
+    this.unitOverride,
+    this.isCharge = false,
   });
 
   final Product product;
   final int qtyMilli;
   final DiscountType discountType;
   final int discountValue;
+  final String tag;
+  final String description;
+  final int? unitPricePaiseOverride;
+  final int? gstRateBpsOverride;
+  final String? unitOverride;
+  final bool isCharge;
+
+  int get effectiveUnitPricePaise =>
+      unitPricePaiseOverride ?? product.sellingPricePaise;
+  int get effectiveGstRateBps => gstRateBpsOverride ?? product.gstRateBps;
+  String get effectiveUnit => unitOverride ?? product.unit;
 
   CartLineDraft copyWith({
     int? qtyMilli,
     DiscountType? discountType,
     int? discountValue,
+    String? tag,
+    String? description,
+    int? unitPricePaiseOverride,
+    int? gstRateBpsOverride,
+    String? unitOverride,
+    bool? isCharge,
   }) => CartLineDraft(
     product: product,
     qtyMilli: qtyMilli ?? this.qtyMilli,
     discountType: discountType ?? this.discountType,
     discountValue: discountValue ?? this.discountValue,
+    tag: tag ?? this.tag,
+    description: description ?? this.description,
+    unitPricePaiseOverride:
+        unitPricePaiseOverride ?? this.unitPricePaiseOverride,
+    gstRateBpsOverride: gstRateBpsOverride ?? this.gstRateBpsOverride,
+    unitOverride: unitOverride ?? this.unitOverride,
+    isCharge: isCharge ?? this.isCharge,
   );
 }
 

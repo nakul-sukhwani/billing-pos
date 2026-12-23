@@ -1334,12 +1334,19 @@ WHERE c.deleted_at IS NULL
     required DocMode docMode,
     required SupplyType supplyType,
     String placeOfSupply = '09-Uttar Pradesh',
+    String? invoiceDate,
+    String? customInvoiceNumber,
     Customer? customer,
+    String? customerNameOverride,
+    String? customerPhoneOverride,
+    String? customerGstinOverride,
     DiscountType billDiscountType = DiscountType.amount,
     int billDiscountValue = 0,
     int paidPaise = 0,
     PaymentMethod paymentMethod = PaymentMethod.cash,
+    List<InvoicePaymentDraft> payments = const [],
     String referenceNo = '',
+    String? termsOverride,
     String notes = '',
     InvoiceTemplate? template,
   }) async {
@@ -1350,10 +1357,10 @@ WHERE c.deleted_at IS NULL
     final lineInputs = cart
         .map(
           (c) => LineInput(
-            unitPricePaise: c.product.sellingPricePaise,
+            unitPricePaise: c.effectiveUnitPricePaise,
             qtyMilli: c.qtyMilli,
-            gstRateBps: c.product.gstRateBps,
-            taxInclusive: c.product.taxInclusive,
+            gstRateBps: c.effectiveGstRateBps,
+            taxInclusive: c.isCharge ? false : c.product.taxInclusive,
             discountType: c.discountType,
             discountValue: c.discountValue,
           ),
@@ -1370,16 +1377,42 @@ WHERE c.deleted_at IS NULL
 
     final nowDt = DateTime.now();
     final now = nowDt.toUtc().toIso8601String();
-    final today = _todayIso();
+    final cleanInvDate = (invoiceDate ?? '').trim();
+    final effectiveDate = RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(cleanInvDate)
+        ? cleanInvDate
+        : _todayIso();
     final fy = financialYearCode(nowDt);
     final invoiceId = _uuid.v4();
-    final clampedPaid = paidPaise.clamp(0, bill.grandTotalPaise);
+    final validPayments = payments.where((p) => p.amountPaise > 0).toList();
+    final rawPaidTotal = validPayments.isNotEmpty
+        ? validPayments.fold<int>(0, (sum, p) => sum + p.amountPaise)
+        : paidPaise;
+    final clampedPaid = rawPaidTotal.clamp(0, bill.grandTotalPaise);
     final due = bill.grandTotalPaise - clampedPaid;
     final paymentStatus = due == 0
         ? 'paid'
         : clampedPaid > 0
         ? 'partial'
         : 'unpaid';
+    final effectiveCustomerName =
+        (customerNameOverride != null && customerNameOverride.trim().isNotEmpty)
+        ? customerNameOverride.trim()
+        : (customer?.name ?? 'Walk-in Customer');
+    final effectiveCustomerPhone =
+        customerPhoneOverride?.trim() ?? (customer?.phone ?? '');
+    final effectiveCustomerGstin =
+        (customerGstinOverride?.trim() ?? (customer?.gstin ?? ''))
+            .toUpperCase();
+    final effectiveTerms = termsOverride != null
+        ? termsOverride.trim()
+        : shop.termsText;
+
+    final manualInvNo = (customInvoiceNumber ?? '').trim();
+    if (manualInvNo.length > 16) {
+      throw ArgumentError(
+        'Invoice number must be 16 characters or fewer (CGST Rule 46).',
+      );
+    }
 
     late Invoice created;
 
@@ -1387,17 +1420,24 @@ WHERE c.deleted_at IS NULL
       final docKey = docMode == DocMode.billOfSupply
           ? 'bill_of_supply'
           : 'tax_invoice';
-      final allocated = await _allocateSequence(
-        shopId: shop.id,
-        docKey: docKey,
-        date: nowDt,
-        fallbackPrefix: docMode == DocMode.billOfSupply
-            ? 'BOS'
-            : shop.invoicePrefix,
-        enforceRule46Limit: true,
-      );
-      final nextSeq = allocated.seq;
-      final invNo = allocated.number;
+      final int nextSeq;
+      final String invNo;
+      if (manualInvNo.isNotEmpty) {
+        nextSeq = 0;
+        invNo = manualInvNo;
+      } else {
+        final allocated = await _allocateSequence(
+          shopId: shop.id,
+          docKey: docKey,
+          date: nowDt,
+          fallbackPrefix: docMode == DocMode.billOfSupply
+              ? 'BOS'
+              : shop.invoicePrefix,
+          enforceRule46Limit: true,
+        );
+        nextSeq = allocated.seq;
+        invNo = allocated.number;
+      }
 
       final tplJson = template != null ? jsonEncode(template.config) : '{}';
       await db.customStatement(
@@ -1419,11 +1459,11 @@ WHERE c.deleted_at IS NULL
           docMode == DocMode.billOfSupply ? 'bill_of_supply' : 'tax_invoice',
           supplyType.name,
           placeOfSupply,
-          today,
+          effectiveDate,
           customer?.id,
-          customer?.name ?? 'Walk-in Customer',
-          customer?.phone ?? '',
-          customer?.gstin ?? '',
+          effectiveCustomerName,
+          effectiveCustomerPhone,
+          effectiveCustomerGstin,
           bill.subtotalPaise,
           bill.itemDiscountPaise,
           billDiscountType.name,
@@ -1439,7 +1479,7 @@ WHERE c.deleted_at IS NULL
           due,
           paymentStatus,
           'active',
-          shop.termsText,
+          effectiveTerms,
           notes.trim(),
           template?.id,
           template?.version ?? 1,
@@ -1456,9 +1496,22 @@ WHERE c.deleted_at IS NULL
         final draft = cart[i];
         final res = bill.lines[i];
         final itemId = _uuid.v4();
-        final snapshotName = draft.product.size.trim().isEmpty
+        final baseName = draft.product.size.trim().isEmpty
             ? draft.product.name
             : '${draft.product.name} (${draft.product.size.trim()})';
+        final snapshotName = draft.description.trim().isEmpty
+            ? baseName
+            : '$baseName - ${draft.description.trim()}';
+        final snapshotBarcode = draft.tag.trim().isNotEmpty
+            ? draft.tag.trim()
+            : draft.product.barcode;
+        final unitSnap = draft.effectiveUnit;
+        final unitPriceSnap = draft.effectiveUnitPricePaise;
+        final gstSnap = docMode == DocMode.billOfSupply
+            ? 0
+            : draft.effectiveGstRateBps;
+        final productIdVal = draft.isCharge ? null : draft.product.id;
+
         await db.customStatement(
           'INSERT INTO invoice_items (id, invoice_id, product_id, product_name_snapshot, '
           'hsn_snapshot, unit_snapshot, barcode_snapshot, qty_milli, mrp_paise, '
@@ -1469,20 +1522,20 @@ WHERE c.deleted_at IS NULL
           [
             itemId,
             invoiceId,
-            draft.product.id,
+            productIdVal,
             snapshotName,
             draft.product.hsnCode,
-            draft.product.unit,
-            draft.product.barcode,
+            unitSnap,
+            snapshotBarcode,
             draft.qtyMilli,
             draft.product.mrpPaise,
             draft.product.costPricePaise,
-            draft.product.sellingPricePaise,
+            unitPriceSnap,
             draft.discountType.name,
             draft.discountValue,
             res.itemDiscountPaise,
             res.taxablePaise,
-            docMode == DocMode.billOfSupply ? 0 : draft.product.gstRateBps,
+            gstSnap,
             res.cgstPaise,
             res.sgstPaise,
             res.igstPaise,
@@ -1493,46 +1546,46 @@ WHERE c.deleted_at IS NULL
           ],
         );
 
-        await db.customStatement(
-          'INSERT INTO stock_movements (id, shop_id, product_id, movement_type, '
-          'qty_delta_milli, unit_cost_paise, ref_type, ref_id, note, created_by, '
-          'created_at, updated_at, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [
-            _uuid.v4(),
-            shop.id,
-            draft.product.id,
-            'sale',
-            -draft.qtyMilli,
-            draft.product.costPricePaise,
-            'invoice',
-            invoiceId,
-            invNo,
-            actor.id,
-            now,
-            now,
-            deviceId,
-          ],
-        );
+        if (!draft.isCharge) {
+          await db.customStatement(
+            'INSERT INTO stock_movements (id, shop_id, product_id, movement_type, '
+            'qty_delta_milli, unit_cost_paise, ref_type, ref_id, note, created_by, '
+            'created_at, updated_at, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              _uuid.v4(),
+              shop.id,
+              draft.product.id,
+              'sale',
+              -draft.qtyMilli,
+              draft.product.costPricePaise,
+              'invoice',
+              invoiceId,
+              invNo,
+              actor.id,
+              now,
+              now,
+              deviceId,
+            ],
+          );
+        }
 
         savedItems.add(
           InvoiceItem(
             id: itemId,
-            productId: draft.product.id,
+            productId: productIdVal,
             productName: snapshotName,
             hsnCode: draft.product.hsnCode,
-            unit: draft.product.unit,
-            barcode: draft.product.barcode,
+            unit: unitSnap,
+            barcode: snapshotBarcode,
             qtyMilli: draft.qtyMilli,
             mrpPaise: draft.product.mrpPaise,
             costPricePaise: draft.product.costPricePaise,
-            unitPricePaise: draft.product.sellingPricePaise,
+            unitPricePaise: unitPriceSnap,
             discountType: draft.discountType,
             discountValue: draft.discountValue,
             discountPaise: res.itemDiscountPaise,
             taxablePaise: res.taxablePaise,
-            gstRateBps: docMode == DocMode.billOfSupply
-                ? 0
-                : draft.product.gstRateBps,
+            gstRateBps: gstSnap,
             cgstPaise: res.cgstPaise,
             sgstPaise: res.sgstPaise,
             igstPaise: res.igstPaise,
@@ -1541,7 +1594,39 @@ WHERE c.deleted_at IS NULL
         );
       }
 
-      if (clampedPaid > 0) {
+      if (validPayments.isNotEmpty) {
+        var remainingCap = clampedPaid;
+        for (final p in validPayments) {
+          if (remainingCap <= 0) break;
+          final applied = p.amountPaise < remainingCap
+              ? p.amountPaise
+              : remainingCap;
+          final pDate = RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(p.paymentDate)
+              ? p.paymentDate
+              : effectiveDate;
+          await db.customStatement(
+            'INSERT INTO payments (id, shop_id, invoice_id, customer_id, payment_date, '
+            'method, amount_paise, reference_no, notes, created_by, created_at, updated_at, device_id) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              _uuid.v4(),
+              shop.id,
+              invoiceId,
+              customer?.id,
+              pDate,
+              p.method.name,
+              applied,
+              p.referenceNo.trim(),
+              'Against $invNo',
+              actor.id,
+              now,
+              now,
+              deviceId,
+            ],
+          );
+          remainingCap -= applied;
+        }
+      } else if (clampedPaid > 0) {
         await db.customStatement(
           'INSERT INTO payments (id, shop_id, invoice_id, customer_id, payment_date, '
           'method, amount_paise, reference_no, notes, created_by, created_at, updated_at, device_id) '
@@ -1551,7 +1636,7 @@ WHERE c.deleted_at IS NULL
             shop.id,
             invoiceId,
             customer?.id,
-            today,
+            effectiveDate,
             paymentMethod.name,
             clampedPaid,
             referenceNo.trim(),
@@ -1582,11 +1667,11 @@ WHERE c.deleted_at IS NULL
         docMode: docMode,
         supplyType: supplyType,
         placeOfSupply: placeOfSupply,
-        invoiceDate: today,
+        invoiceDate: effectiveDate,
         customerId: customer?.id,
-        customerName: customer?.name ?? 'Walk-in Customer',
-        customerPhone: customer?.phone ?? '',
-        customerGstin: customer?.gstin ?? '',
+        customerName: effectiveCustomerName,
+        customerPhone: effectiveCustomerPhone,
+        customerGstin: effectiveCustomerGstin,
         subtotalPaise: bill.subtotalPaise,
         itemDiscountPaise: bill.itemDiscountPaise,
         billDiscountType: billDiscountType,
@@ -1602,7 +1687,7 @@ WHERE c.deleted_at IS NULL
         duePaise: due,
         paymentStatus: paymentStatus,
         status: InvoiceStatus.active,
-        termsSnapshot: shop.termsText,
+        termsSnapshot: effectiveTerms,
         notes: notes.trim(),
         templateId: template?.id,
         templateVersion: template?.version ?? 1,

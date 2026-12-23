@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:drift/drift.dart' show Variable;
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 import 'package:shopbill_backend/shopbill_backend.dart';
@@ -550,6 +551,86 @@ void main() {
           expect(purCsv, contains('Matangi Wholesale Textiles'));
           final seqs = await store.listDocumentSequences();
           expect(seqs.length, 9);
+
+          // Split Payment 1 + Payment 2, line overrides, tag/description & charge line
+          final splitBeforeStock = await db
+              .customSelect(
+                'SELECT COUNT(*) AS c FROM stock_movements WHERE product_id = ?',
+                variables: [Variable.withString(saree1.id)],
+              )
+              .getSingle();
+          final splitInv = await store.saveInvoice(
+            actor: admin,
+            cart: [
+              CartLineDraft(
+                product: saree1,
+                qtyMilli: 1000,
+                tag: 'TAG-09',
+                description: 'Gift box',
+                unitPricePaiseOverride: 100000,
+                discountType: DiscountType.percent,
+                discountValue: 1000, // 10% off -> 90000
+              ),
+              const CartLineDraft(
+                product: Product(
+                  id: 'shipping_charge',
+                  shopId: 'shop',
+                  name: 'Shipping Charge',
+                  unit: 'JOB',
+                  mrpPaise: 5000,
+                  costPricePaise: 0,
+                  sellingPricePaise: 5000,
+                  taxInclusive: false,
+                ),
+                qtyMilli: 1000,
+                isCharge: true,
+              ),
+            ],
+            docMode: DocMode.billOfSupply,
+            supplyType: SupplyType.intra,
+            customInvoiceNumber: 'INV-SPLIT-1',
+            invoiceDate: '2026-12-23',
+            customerNameOverride: 'Cash Customer',
+            termsOverride: 'No return',
+            payments: const [
+              InvoicePaymentDraft(
+                paymentDate: '2026-12-23',
+                method: PaymentMethod.cash,
+                amountPaise: 50000,
+              ),
+              InvoicePaymentDraft(
+                paymentDate: '2026-12-23',
+                method: PaymentMethod.upi,
+                amountPaise: 45000,
+                referenceNo: 'UPI-SPLIT-2',
+              ),
+            ],
+          );
+          expect(splitInv.invoiceNumber, 'INV-SPLIT-1');
+          expect(splitInv.invoiceDate, '2026-12-23');
+          expect(splitInv.grandTotalPaise, 95000);
+          expect(splitInv.paidPaise, 95000);
+          expect(splitInv.duePaise, 0);
+          expect(splitInv.items.first.barcode, 'TAG-09');
+          expect(splitInv.items.first.productName, contains('Gift box'));
+          expect(splitInv.items.last.productId, isNull);
+          final splitPayRows = await db
+              .customSelect(
+                'SELECT COUNT(*) AS c FROM payments WHERE invoice_id = ?',
+                variables: [Variable.withString(splitInv.id)],
+              )
+              .getSingle();
+          expect(splitPayRows.read<int>('c'), 2);
+          final splitAfterStock = await db
+              .customSelect(
+                'SELECT COUNT(*) AS c FROM stock_movements WHERE product_id = ?',
+                variables: [Variable.withString(saree1.id)],
+              )
+              .getSingle();
+          expect(
+            splitAfterStock.read<int>('c'),
+            splitBeforeStock.read<int>('c') + 1,
+          );
 
           // Gate 6 & 13: DPDP anonymize wipes PII while preserving totals + zero PII in audit_log
           await store.anonymizeCustomer(actor: admin, customerId: customer.id);
