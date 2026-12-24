@@ -10,6 +10,7 @@ import 'package:shopbill_backend/shopbill_backend.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../platform/invoice_pdf_renderer.dart';
+import '../../platform/share_service.dart';
 import '../../state/app_providers.dart';
 
 const List<String> _units = ['PCS', 'MTR', 'SET', 'KG', 'GM', 'LTR', 'BOX'];
@@ -490,6 +491,7 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
   }
 
   Future<void> _openCameraScanner() async {
+    var popped = false;
     final scanned = await showDialog<String>(
       context: context,
       builder: (ctx) => Dialog(
@@ -504,17 +506,24 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
                 actions: [
                   IconButton(
                     icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.of(ctx).pop(),
+                    onPressed: () {
+                      if (!popped) {
+                        popped = true;
+                        Navigator.of(ctx).pop();
+                      }
+                    },
                   ),
                 ],
               ),
               Expanded(
                 child: MobileScanner(
                   onDetect: (capture) {
+                    if (popped) return;
                     final code = capture.barcodes.isEmpty
                         ? null
                         : capture.barcodes.first.rawValue;
                     if (code != null && code.isNotEmpty) {
+                      popped = true;
                       Navigator.of(ctx).pop(code);
                     }
                   },
@@ -845,7 +854,68 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
     }
   }
 
-  Future<void> _saveBill({required bool printAfter}) async {
+  Future<void> _saveAndSendWhatsApp() async {
+    if (_cart.isEmpty || _saving) return;
+    final phoneCtrl = TextEditingController(text: _contactCtrl.text.trim());
+    String? err;
+    final phone = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModal) => AlertDialog(
+          title: const Text('Send Bill on WhatsApp'),
+          content: TextField(
+            controller: phoneCtrl,
+            autofocus: true,
+            keyboardType: TextInputType.phone,
+            decoration: InputDecoration(
+              labelText: 'Customer WhatsApp Number',
+              hintText: '10-digit mobile number',
+              prefixIcon: const Icon(Icons.phone_outlined),
+              errorText: err,
+            ),
+            onSubmitted: (_) {
+              final d = phoneCtrl.text.replaceAll(RegExp(r'[^0-9]'), '');
+              if (d.length < 10) {
+                setModal(() => err = 'Enter valid 10+ digit number');
+                return;
+              }
+              Navigator.pop(ctx, d);
+            },
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: ShopBillColors.primary,
+              ),
+              onPressed: () {
+                final d = phoneCtrl.text.replaceAll(RegExp(r'[^0-9]'), '');
+                if (d.length < 10) {
+                  setModal(() => err = 'Enter valid 10+ digit number');
+                  return;
+                }
+                Navigator.pop(ctx, d);
+              },
+              icon: const Icon(Icons.chat_outlined, size: 18),
+              label: const Text('Save & Send'),
+            ),
+          ],
+        ),
+      ),
+    );
+    phoneCtrl.dispose();
+    if (phone == null || !mounted) return;
+    _contactCtrl.text = phone;
+    await _saveBill(printAfter: false, shareWhatsApp: true);
+  }
+
+  Future<void> _saveBill({
+    required bool printAfter,
+    bool shareWhatsApp = false,
+  }) async {
     final LicenseStatus license;
     try {
       license = await ref.read(licenseStatusProvider.future);
@@ -986,6 +1056,22 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
       });
       ref.read(dataRevisionProvider.notifier).bump();
       await _loadData();
+      if (shareWhatsApp) {
+        try {
+          await ShareService.openWhatsAppBill(shop: shop, invoice: saved);
+        } catch (e) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  'Saved ${saved.invoiceNumber}, but could not open WhatsApp: $e',
+                ),
+              ),
+            );
+          }
+        }
+      }
+
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -1040,19 +1126,52 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
         autofocus: true,
         child: Container(
           color: ShopBillColors.paper,
-          child: Column(
-            children: [
-              // 1. Slim Top Invoice Bar (+ expandable details)
-              _buildTopBar(isNonGst),
-              // 2. Clean Single-Row Item Entry Strip (+ expandable details)
-              _buildItemEntryBar(isNonGst),
-              // 3. Full-Width Breathing Line-Item Ledger Table
-              Expanded(child: _buildLedgerTable(bill)),
-              // 4. Calm 2-Column Footer (Payment & Options | Totals)
-              _buildFooter(bill, totalQtyMilli),
-              // 5. Sticky Action Bar
-              _buildActionBar(totalQtyMilli, balancePaise),
-            ],
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final isCompact = constraints.maxWidth < 900;
+              if (isCompact) {
+                return Column(
+                  children: [
+                    Expanded(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: Column(
+                          children: [
+                            _buildTopBar(isNonGst, isCompact: true),
+                            _buildItemEntryBar(isNonGst, isCompact: true),
+                            _buildLedgerTable(bill, isCompact: true),
+                            _buildFooter(bill, totalQtyMilli, isCompact: true),
+                          ],
+                        ),
+                      ),
+                    ),
+                    _buildActionBar(
+                      totalQtyMilli,
+                      balancePaise,
+                      isCompact: true,
+                    ),
+                  ],
+                );
+              }
+              return Column(
+                children: [
+                  // 1. Slim Top Invoice Bar (+ expandable details)
+                  _buildTopBar(isNonGst, isCompact: false),
+                  // 2. Clean Single-Row Item Entry Strip (+ expandable details)
+                  _buildItemEntryBar(isNonGst, isCompact: false),
+                  // 3. Full-Width Breathing Line-Item Ledger Table
+                  Expanded(child: _buildLedgerTable(bill, isCompact: false)),
+                  // 4. Calm 2-Column Footer (Payment & Options | Totals)
+                  _buildFooter(bill, totalQtyMilli, isCompact: false),
+                  // 5. Sticky Action Bar
+                  _buildActionBar(
+                    totalQtyMilli,
+                    balancePaise,
+                    isCompact: false,
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),
@@ -1061,302 +1180,325 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
 
   // ---------------- 1. Top Invoice Bar ----------------
 
-  Widget _buildTopBar(bool isNonGst) {
+  Widget _buildTopBar(bool isNonGst, {required bool isCompact}) {
+    final docToggle = _PillToggle<DocMode>(
+      value: _docMode,
+      options: const [
+        (DocMode.taxInvoice, 'GST'),
+        (DocMode.billOfSupply, 'Non GST'),
+      ],
+      onChanged: (v) => setState(() => _docMode = v),
+    );
+    final customerField = _isCustomerAc
+        ? DropdownButtonFormField<String?>(
+            initialValue: _selectedCustomer?.id,
+            isExpanded: true,
+            decoration: const InputDecoration(
+              labelText: 'Customer',
+              isDense: true,
+              contentPadding: EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 10,
+              ),
+            ),
+            items: _customers
+                .map(
+                  (c) => DropdownMenuItem<String?>(
+                    value: c.id,
+                    child: Text(
+                      c.duePaise > 0
+                          ? '${c.name} · Due ${formatRupees(c.duePaise)}'
+                          : c.name,
+                    ),
+                  ),
+                )
+                .toList(),
+            onChanged: (id) {
+              final found = _customers.where((c) => c.id == id);
+              if (found.isEmpty) return;
+              final c = found.first;
+              setState(() {
+                _selectedCustomer = c;
+                _customerNameCtrl.text = c.name;
+                _contactCtrl.text = c.phone;
+                _addressCtrl.text = c.address;
+                _gstinCtrl.text = c.gstin;
+                if (indianStateCodes.containsKey(c.stateCode)) {
+                  _posCode = c.stateCode;
+                }
+              });
+            },
+          )
+        : TextField(
+            controller: _customerNameCtrl,
+            decoration: const InputDecoration(
+              labelText: 'Customer',
+              isDense: true,
+              contentPadding: EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 10,
+              ),
+            ),
+          );
+    final taxTag = _SubtleTag(
+      label: isNonGst
+          ? '0% Tax'
+          : _supplyType == SupplyType.inter
+          ? 'IGST'
+          : 'CGST + SGST',
+      tone: _supplyType == SupplyType.inter && !isNonGst
+          ? ShopBillColors.warningInk
+          : ShopBillColors.sidebar,
+      bg: _supplyType == SupplyType.inter && !isNonGst
+          ? ShopBillColors.warningBg
+          : ShopBillColors.subtleRow,
+    );
+    final datePicker = InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: () =>
+          _pickDate(_invoiceDate, (d) => setState(() => _invoiceDate = d)),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: ShopBillColors.subtleRow,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: ShopBillColors.ledgerBorder),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.calendar_today,
+              size: 14,
+              color: ShopBillColors.muted,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              _fmtDisplayDate(_invoiceDate),
+              style: tabularNumberStyle.copyWith(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    final detailsBtn = TextButton.icon(
+      style: TextButton.styleFrom(
+        foregroundColor: ShopBillColors.sidebar,
+        visualDensity: VisualDensity.compact,
+      ),
+      onPressed: () => setState(() => _showMoreHeader = !_showMoreHeader),
+      icon: Icon(_showMoreHeader ? Icons.expand_less : Icons.tune, size: 17),
+      label: Text(_showMoreHeader ? 'Less' : 'Details'),
+    );
+
+    final acctToggle = _PillToggle<bool>(
+      value: _isCustomerAc,
+      options: const [(false, 'Cash A/c'), (true, 'Customer A/c')],
+      onChanged: (v) {
+        setState(() {
+          _isCustomerAc = v;
+          if (!v) {
+            _selectedCustomer = null;
+            _customerNameCtrl.text = 'CASH';
+          }
+        });
+      },
+    );
+    final invNoField = TextField(
+      controller: _invNoCtrl,
+      decoration: const InputDecoration(
+        labelText: 'Invoice No.',
+        hintText: 'Auto',
+        isDense: true,
+      ),
+    );
+    final posField = DropdownButtonFormField<String>(
+      initialValue: indianStateCodes.containsKey(_posCode) ? _posCode : '09',
+      isExpanded: true,
+      decoration: const InputDecoration(
+        labelText: 'Place of Supply',
+        isDense: true,
+      ),
+      items: indianStateCodes.entries
+          .map(
+            (e) => DropdownMenuItem(
+              value: e.key,
+              child: Text('${e.key} - ${e.value}'),
+            ),
+          )
+          .toList(),
+      onChanged: (v) {
+        if (v != null) setState(() => _posCode = v);
+      },
+    );
+    final dueField = InkWell(
+      onTap: () => _pickDate(_dueDate, (d) => setState(() => _dueDate = d)),
+      child: InputDecorator(
+        decoration: InputDecoration(
+          labelText: 'Due Date',
+          isDense: true,
+          suffixIcon: IconButton(
+            tooltip: 'Credit Period',
+            padding: EdgeInsets.zero,
+            icon: const Icon(Icons.schedule, size: 16),
+            onPressed: _openCreditPeriodDialog,
+          ),
+        ),
+        child: Text(
+          _fmtDisplayDate(_dueDate),
+          style: const TextStyle(fontSize: 13),
+        ),
+      ),
+    );
+    final tierField = DropdownButtonFormField<String>(
+      initialValue: _priceTier,
+      isExpanded: true,
+      decoration: const InputDecoration(labelText: 'Tier', isDense: true),
+      items: const [
+        DropdownMenuItem(value: 'Retail', child: Text('Retail')),
+        DropdownMenuItem(value: 'Wholesale', child: Text('Wholesale')),
+      ],
+      onChanged: (v) {
+        if (v != null) setState(() => _priceTier = v);
+      },
+    );
+    final contactField = TextField(
+      controller: _contactCtrl,
+      keyboardType: TextInputType.phone,
+      decoration: const InputDecoration(
+        labelText: 'Contact No.',
+        isDense: true,
+      ),
+    );
+    final addressField = TextField(
+      controller: _addressCtrl,
+      decoration: const InputDecoration(
+        labelText: 'Billing Address',
+        isDense: true,
+      ),
+    );
+    final shipAddrField = TextField(
+      controller: _shippingAddrCtrl,
+      decoration: const InputDecoration(
+        labelText: 'Shipping Address (optional)',
+        isDense: true,
+      ),
+    );
+    final gstinField = TextField(
+      controller: _gstinCtrl,
+      enabled: !isNonGst,
+      textCapitalization: TextCapitalization.characters,
+      decoration: InputDecoration(
+        labelText: 'Customer GSTIN',
+        isDense: true,
+        filled: isNonGst,
+        fillColor: ShopBillColors.subtleRow,
+      ),
+    );
+
     return Container(
-      margin: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      margin: EdgeInsets.fromLTRB(
+        isCompact ? 12 : 16,
+        isCompact ? 10 : 12,
+        isCompact ? 12 : 16,
+        0,
+      ),
+      padding: EdgeInsets.symmetric(
+        horizontal: isCompact ? 12 : 14,
+        vertical: 10,
+      ),
       decoration: BoxDecoration(
         color: ShopBillColors.surface,
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: ShopBillColors.ledgerBorder),
       ),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              _PillToggle<DocMode>(
-                value: _docMode,
-                options: const [
-                  (DocMode.taxInvoice, 'GST'),
-                  (DocMode.billOfSupply, 'Non GST'),
-                ],
-                onChanged: (v) => setState(() => _docMode = v),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                flex: 2,
-                child: _isCustomerAc
-                    ? DropdownButtonFormField<String?>(
-                        initialValue: _selectedCustomer?.id,
-                        isExpanded: true,
-                        decoration: const InputDecoration(
-                          labelText: 'Customer',
-                          isDense: true,
-                          contentPadding: EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 10,
-                          ),
-                        ),
-                        items: _customers
-                            .map(
-                              (c) => DropdownMenuItem<String?>(
-                                value: c.id,
-                                child: Text(
-                                  c.duePaise > 0
-                                      ? '${c.name} · Due ${formatRupees(c.duePaise)}'
-                                      : c.name,
-                                ),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (id) {
-                          final found = _customers.where((c) => c.id == id);
-                          if (found.isEmpty) return;
-                          final c = found.first;
-                          setState(() {
-                            _selectedCustomer = c;
-                            _customerNameCtrl.text = c.name;
-                            _contactCtrl.text = c.phone;
-                            _addressCtrl.text = c.address;
-                            _gstinCtrl.text = c.gstin;
-                            if (indianStateCodes.containsKey(c.stateCode)) {
-                              _posCode = c.stateCode;
-                            }
-                          });
-                        },
-                      )
-                    : TextField(
-                        controller: _customerNameCtrl,
-                        decoration: const InputDecoration(
-                          labelText: 'Customer',
-                          isDense: true,
-                          contentPadding: EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 10,
-                          ),
-                        ),
-                      ),
-              ),
-              const SizedBox(width: 10),
-              _SubtleTag(
-                label: isNonGst
-                    ? '0% Tax'
-                    : _supplyType == SupplyType.inter
-                    ? 'IGST'
-                    : 'CGST + SGST',
-                tone: _supplyType == SupplyType.inter && !isNonGst
-                    ? ShopBillColors.warningInk
-                    : ShopBillColors.sidebar,
-                bg: _supplyType == SupplyType.inter && !isNonGst
-                    ? ShopBillColors.warningBg
-                    : ShopBillColors.subtleRow,
-              ),
-              const SizedBox(width: 10),
-              InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () => _pickDate(
-                  _invoiceDate,
-                  (d) => setState(() => _invoiceDate = d),
-                ),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: ShopBillColors.subtleRow,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: ShopBillColors.ledgerBorder),
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(
-                        Icons.calendar_today,
-                        size: 14,
-                        color: ShopBillColors.muted,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        _fmtDisplayDate(_invoiceDate),
-                        style: tabularNumberStyle.copyWith(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              TextButton.icon(
-                style: TextButton.styleFrom(
-                  foregroundColor: ShopBillColors.sidebar,
-                ),
-                onPressed: () =>
-                    setState(() => _showMoreHeader = !_showMoreHeader),
-                icon: Icon(
-                  _showMoreHeader ? Icons.expand_less : Icons.tune,
-                  size: 17,
-                ),
-                label: Text(_showMoreHeader ? 'Less' : 'Details'),
-              ),
-            ],
-          ),
+          if (isCompact) ...[
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [docToggle, taxTag, datePicker, detailsBtn],
+            ),
+            const SizedBox(height: 10),
+            customerField,
+          ] else
+            Row(
+              children: [
+                docToggle,
+                const SizedBox(width: 12),
+                Expanded(flex: 2, child: customerField),
+                const SizedBox(width: 10),
+                taxTag,
+                const SizedBox(width: 10),
+                datePicker,
+                const SizedBox(width: 8),
+                detailsBtn,
+              ],
+            ),
           if (_showMoreHeader) ...[
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 10),
               child: Divider(height: 1),
             ),
-            Row(
-              children: [
-                _PillToggle<bool>(
-                  value: _isCustomerAc,
-                  options: const [(false, 'Cash A/c'), (true, 'Customer A/c')],
-                  onChanged: (v) {
-                    setState(() {
-                      _isCustomerAc = v;
-                      if (!v) {
-                        _selectedCustomer = null;
-                        _customerNameCtrl.text = 'CASH';
-                      }
-                    });
-                  },
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _invNoCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Invoice No.',
-                      hintText: 'Auto',
-                      isDense: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: DropdownButtonFormField<String>(
-                    initialValue: indianStateCodes.containsKey(_posCode)
-                        ? _posCode
-                        : '09',
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Place of Supply',
-                      isDense: true,
-                    ),
-                    items: indianStateCodes.entries
-                        .map(
-                          (e) => DropdownMenuItem(
-                            value: e.key,
-                            child: Text('${e.key} - ${e.value}'),
-                          ),
-                        )
-                        .toList(),
-                    onChanged: (v) {
-                      if (v != null) setState(() => _posCode = v);
-                    },
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: InkWell(
-                    onTap: () => _pickDate(
-                      _dueDate,
-                      (d) => setState(() => _dueDate = d),
-                    ),
-                    child: InputDecorator(
-                      decoration: InputDecoration(
-                        labelText: 'Due Date',
-                        isDense: true,
-                        suffixIcon: IconButton(
-                          tooltip: 'Credit Period',
-                          padding: EdgeInsets.zero,
-                          icon: const Icon(Icons.schedule, size: 16),
-                          onPressed: _openCreditPeriodDialog,
-                        ),
-                      ),
-                      child: Text(
-                        _fmtDisplayDate(_dueDate),
-                        style: const TextStyle(fontSize: 13),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                SizedBox(
-                  width: 120,
-                  child: DropdownButtonFormField<String>(
-                    initialValue: _priceTier,
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Tier',
-                      isDense: true,
-                    ),
-                    items: const [
-                      DropdownMenuItem(value: 'Retail', child: Text('Retail')),
-                      DropdownMenuItem(
-                        value: 'Wholesale',
-                        child: Text('Wholesale'),
-                      ),
-                    ],
-                    onChanged: (v) {
-                      if (v != null) setState(() => _priceTier = v);
-                    },
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _contactCtrl,
-                    keyboardType: TextInputType.phone,
-                    decoration: const InputDecoration(
-                      labelText: 'Contact No.',
-                      isDense: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  flex: 2,
-                  child: TextField(
-                    controller: _addressCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Billing Address',
-                      isDense: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  flex: 2,
-                  child: TextField(
-                    controller: _shippingAddrCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Shipping Address (optional)',
-                      isDense: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _gstinCtrl,
-                    enabled: !isNonGst,
-                    textCapitalization: TextCapitalization.characters,
-                    decoration: InputDecoration(
-                      labelText: 'Customer GSTIN',
-                      isDense: true,
-                      filled: isNonGst,
-                      fillColor: ShopBillColors.subtleRow,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+            if (isCompact) ...[
+              acctToggle,
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(child: invNoField),
+                  const SizedBox(width: 8),
+                  Expanded(child: tierField),
+                ],
+              ),
+              const SizedBox(height: 10),
+              posField,
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(child: dueField),
+                  const SizedBox(width: 8),
+                  Expanded(child: contactField),
+                ],
+              ),
+              const SizedBox(height: 10),
+              addressField,
+              const SizedBox(height: 10),
+              shipAddrField,
+              const SizedBox(height: 10),
+              gstinField,
+            ] else ...[
+              Row(
+                children: [
+                  acctToggle,
+                  const SizedBox(width: 10),
+                  Expanded(child: invNoField),
+                  const SizedBox(width: 10),
+                  Expanded(child: posField),
+                  const SizedBox(width: 10),
+                  Expanded(child: dueField),
+                  const SizedBox(width: 10),
+                  SizedBox(width: 120, child: tierField),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(child: contactField),
+                  const SizedBox(width: 10),
+                  Expanded(flex: 2, child: addressField),
+                  const SizedBox(width: 10),
+                  Expanded(flex: 2, child: shipAddrField),
+                  const SizedBox(width: 10),
+                  Expanded(child: gstinField),
+                ],
+              ),
+            ],
           ],
         ],
       ),
@@ -1365,11 +1507,130 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
 
   // ---------------- 2. Item Entry Bar ----------------
 
-  Widget _buildItemEntryBar(bool isNonGst) {
+  Widget _buildItemEntryBar(bool isNonGst, {required bool isCompact}) {
     final lineAmt = _parseDraftAmountPaise();
+    final barcodeField = TextField(
+      controller: _barcodeCtrl,
+      focusNode: _barcodeFocus,
+      autofocus: !isCompact,
+      onSubmitted: _handleBarcodeSubmit,
+      decoration: const InputDecoration(
+        labelText: 'Barcode (F2)',
+        isDense: true,
+        filled: true,
+        fillColor: ShopBillColors.warningBg,
+        prefixIcon: Icon(Icons.qr_code_2, size: 18),
+      ),
+    );
+    final itemNameField = TextField(
+      controller: _itemNameCtrl,
+      onSubmitted: (_) =>
+          _openCatalogPicker(initialQuery: _itemNameCtrl.text.trim()),
+      decoration: InputDecoration(
+        labelText: 'Item Name',
+        isDense: true,
+        suffixIcon: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            IconButton(
+              tooltip: 'Browse Catalog',
+              icon: const Icon(Icons.search, size: 18),
+              onPressed: () =>
+                  _openCatalogPicker(initialQuery: _itemNameCtrl.text.trim()),
+            ),
+            IconButton(
+              tooltip: 'Quick Add Product',
+              icon: const Icon(Icons.add_box_outlined, size: 18),
+              onPressed: _openQuickAddProduct,
+            ),
+          ],
+        ),
+      ),
+    );
+    final qtyField = TextField(
+      controller: _qtyCtrl,
+      onChanged: (_) => setState(() {}),
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      decoration: const InputDecoration(labelText: 'Qty', isDense: true),
+    );
+    final rateField = TextField(
+      controller: _priceCtrl,
+      onChanged: (_) => setState(() {}),
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      decoration: const InputDecoration(labelText: 'Rate (₹)', isDense: true),
+    );
+    final discField = TextField(
+      controller: _discPctCtrl,
+      onChanged: (_) => setState(() {}),
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      decoration: const InputDecoration(labelText: 'Disc %', isDense: true),
+    );
+    final gstField = DropdownButtonFormField<int>(
+      initialValue: _draftGstBps,
+      isExpanded: true,
+      decoration: const InputDecoration(labelText: 'GST %', isDense: true),
+      items: _gstRatesBps
+          .map(
+            (bps) => DropdownMenuItem(
+              value: bps,
+              child: Text('${(bps / 100).toStringAsFixed(0)}%'),
+            ),
+          )
+          .toList(),
+      onChanged: (v) {
+        if (v != null) setState(() => _draftGstBps = v);
+      },
+    );
+    final amountBlock = Column(
+      crossAxisAlignment: isCompact
+          ? CrossAxisAlignment.start
+          : CrossAxisAlignment.end,
+      children: [
+        const Text(
+          'AMOUNT',
+          style: TextStyle(
+            fontSize: 10,
+            letterSpacing: 0.4,
+            color: ShopBillColors.muted,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        Text(
+          formatRupees(lineAmt),
+          style: tabularNumberStyle.copyWith(
+            fontSize: 15,
+            fontWeight: FontWeight.w700,
+            color: ShopBillColors.sidebar,
+          ),
+        ),
+      ],
+    );
+    final addButton = SizedBox(
+      height: 44,
+      child: FilledButton.icon(
+        onPressed: _addDraftLine,
+        style: FilledButton.styleFrom(
+          backgroundColor: ShopBillColors.sidebar,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+        ),
+        icon: const Icon(Icons.add, size: 18),
+        label: const Text('Add'),
+      ),
+    );
+
     return Container(
-      margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+      margin: EdgeInsets.fromLTRB(
+        isCompact ? 12 : 16,
+        10,
+        isCompact ? 12 : 16,
+        0,
+      ),
+      padding: EdgeInsets.fromLTRB(
+        isCompact ? 12 : 14,
+        12,
+        isCompact ? 12 : 14,
+        8,
+      ),
       decoration: BoxDecoration(
         color: ShopBillColors.surface,
         borderRadius: BorderRadius.circular(10),
@@ -1378,266 +1639,233 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              SizedBox(
-                width: 155,
-                child: TextField(
-                  controller: _barcodeCtrl,
-                  focusNode: _barcodeFocus,
-                  autofocus: true,
-                  onSubmitted: _handleBarcodeSubmit,
-                  decoration: const InputDecoration(
-                    labelText: 'Barcode (F2)',
-                    isDense: true,
-                    filled: true,
-                    fillColor: ShopBillColors.warningBg,
-                    prefixIcon: Icon(Icons.qr_code_2, size: 18),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                flex: 3,
-                child: TextField(
-                  controller: _itemNameCtrl,
-                  onSubmitted: (_) => _openCatalogPicker(
-                    initialQuery: _itemNameCtrl.text.trim(),
-                  ),
-                  decoration: InputDecoration(
-                    labelText: 'Item Name',
-                    isDense: true,
-                    suffixIcon: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IconButton(
-                          tooltip: 'Browse Catalog',
-                          icon: const Icon(Icons.search, size: 18),
-                          onPressed: () => _openCatalogPicker(
-                            initialQuery: _itemNameCtrl.text.trim(),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Quick Add Product',
-                          icon: const Icon(Icons.add_box_outlined, size: 18),
-                          onPressed: _openQuickAddProduct,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              SizedBox(
-                width: 72,
-                child: TextField(
-                  controller: _qtyCtrl,
-                  onChanged: (_) => setState(() {}),
-                  keyboardType: const TextInputType.numberWithOptions(
-                    decimal: true,
-                  ),
-                  decoration: const InputDecoration(
-                    labelText: 'Qty',
-                    isDense: true,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              SizedBox(
-                width: 120,
-                child: TextField(
-                  controller: _priceCtrl,
-                  onChanged: (_) => setState(() {}),
-                  keyboardType: const TextInputType.numberWithOptions(
-                    decimal: true,
-                  ),
-                  decoration: const InputDecoration(
-                    labelText: 'Rate (₹)',
-                    isDense: true,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              SizedBox(
-                width: 82,
-                child: TextField(
-                  controller: _discPctCtrl,
-                  onChanged: (_) => setState(() {}),
-                  keyboardType: const TextInputType.numberWithOptions(
-                    decimal: true,
-                  ),
-                  decoration: const InputDecoration(
-                    labelText: 'Disc %',
-                    isDense: true,
-                  ),
-                ),
-              ),
-              if (!isNonGst) ...[
-                const SizedBox(width: 10),
-                SizedBox(
-                  width: 84,
-                  child: DropdownButtonFormField<int>(
-                    initialValue: _draftGstBps,
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'GST %',
-                      isDense: true,
-                    ),
-                    items: _gstRatesBps
-                        .map(
-                          (bps) => DropdownMenuItem(
-                            value: bps,
-                            child: Text('${(bps / 100).toStringAsFixed(0)}%'),
-                          ),
-                        )
-                        .toList(),
-                    onChanged: (v) {
-                      if (v != null) setState(() => _draftGstBps = v);
-                    },
-                  ),
-                ),
-              ],
-              const SizedBox(width: 14),
-              SizedBox(
-                width: 96,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    const Text(
-                      'AMOUNT',
-                      style: TextStyle(
-                        fontSize: 10,
-                        letterSpacing: 0.4,
-                        color: ShopBillColors.muted,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    Text(
-                      formatRupees(lineAmt),
-                      style: tabularNumberStyle.copyWith(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        color: ShopBillColors.sidebar,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 12),
-              SizedBox(
-                height: 44,
-                child: FilledButton.icon(
-                  onPressed: _addDraftLine,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: ShopBillColors.sidebar,
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                  ),
-                  icon: const Icon(Icons.add, size: 18),
-                  label: const Text('Add'),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Row(
-            children: [
-              TextButton.icon(
-                style: TextButton.styleFrom(
-                  foregroundColor: ShopBillColors.muted,
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                ),
-                onPressed: () => setState(() => _showMoreItem = !_showMoreItem),
-                icon: Icon(
-                  _showMoreItem ? Icons.expand_less : Icons.add,
-                  size: 14,
-                ),
-                label: Text(
-                  _showMoreItem
-                      ? 'Hide extra item fields'
-                      : 'Unit · MRP · Tag / Note · Calculators',
-                  style: const TextStyle(fontSize: 12),
-                ),
-              ),
-            ],
-          ),
-          if (_showMoreItem) ...[
-            const SizedBox(height: 6),
+          if (isCompact) ...[
             Row(
               children: [
-                _PillToggle<bool>(
-                  value: _useItemTag,
-                  options: const [(true, 'Tag'), (false, 'Code')],
-                  onChanged: (v) => setState(() => _useItemTag = v),
-                ),
-                const SizedBox(width: 10),
-                SizedBox(
-                  width: 90,
-                  child: DropdownButtonFormField<String>(
-                    initialValue: _draftUnit,
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Unit',
-                      isDense: true,
-                    ),
-                    items: _units
-                        .map((u) => DropdownMenuItem(value: u, child: Text(u)))
-                        .toList(),
-                    onChanged: (v) {
-                      if (v != null) setState(() => _draftUnit = v);
-                    },
-                  ),
-                ),
-                const SizedBox(width: 10),
-                SizedBox(
-                  width: 105,
-                  child: TextField(
-                    controller: _mrpCtrl,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    decoration: const InputDecoration(
-                      labelText: 'MRP (₹)',
-                      isDense: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                SizedBox(
-                  width: 130,
-                  child: TextField(
-                    controller: _tagCtrl,
-                    decoration: InputDecoration(
-                      labelText: _useItemTag ? 'Item Tag' : 'Item Code',
-                      isDense: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _descCtrl,
-                    onSubmitted: (_) => _addDraftLine(),
-                    decoration: const InputDecoration(
-                      labelText: 'Description / Size',
-                      isDense: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed: () => _openCalculator(forDiscount: false),
-                  icon: const Icon(Icons.calculate_outlined, size: 15),
-                  label: const Text('GST Calc'),
-                ),
+                Expanded(child: barcodeField),
                 const SizedBox(width: 6),
-                OutlinedButton.icon(
-                  onPressed: () => _openCalculator(forDiscount: true),
-                  icon: const Icon(Icons.percent, size: 15),
-                  label: const Text('Disc Calc'),
+                IconButton.outlined(
+                  tooltip: 'Scan Barcode',
+                  icon: const Icon(Icons.qr_code_scanner, size: 20),
+                  onPressed: _openCameraScanner,
                 ),
               ],
             ),
+            const SizedBox(height: 8),
+            itemNameField,
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(child: qtyField),
+                const SizedBox(width: 8),
+                Expanded(flex: 2, child: rateField),
+                const SizedBox(width: 8),
+                Expanded(child: discField),
+                if (!isNonGst) ...[
+                  const SizedBox(width: 8),
+                  Expanded(child: gstField),
+                ],
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(children: [amountBlock, const Spacer(), addButton]),
+          ] else
+            Row(
+              children: [
+                SizedBox(width: 155, child: barcodeField),
+                const SizedBox(width: 10),
+                Expanded(flex: 3, child: itemNameField),
+                const SizedBox(width: 10),
+                SizedBox(width: 72, child: qtyField),
+                const SizedBox(width: 10),
+                SizedBox(width: 120, child: rateField),
+                const SizedBox(width: 10),
+                SizedBox(width: 82, child: discField),
+                if (!isNonGst) ...[
+                  const SizedBox(width: 10),
+                  SizedBox(width: 84, child: gstField),
+                ],
+                const SizedBox(width: 14),
+                SizedBox(width: 96, child: amountBlock),
+                const SizedBox(width: 12),
+                addButton,
+              ],
+            ),
+          const SizedBox(height: 4),
+          TextButton.icon(
+            style: TextButton.styleFrom(
+              foregroundColor: ShopBillColors.muted,
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+            ),
+            onPressed: () => setState(() => _showMoreItem = !_showMoreItem),
+            icon: Icon(_showMoreItem ? Icons.expand_less : Icons.add, size: 14),
+            label: Text(
+              _showMoreItem
+                  ? 'Hide extra item fields'
+                  : 'Unit · MRP · Tag / Note · Calculators',
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          if (_showMoreItem) ...[
+            const SizedBox(height: 6),
+            if (isCompact) ...[
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  _PillToggle<bool>(
+                    value: _useItemTag,
+                    options: const [(true, 'Tag'), (false, 'Code')],
+                    onChanged: (v) => setState(() => _useItemTag = v),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _openCalculator(forDiscount: false),
+                    icon: const Icon(Icons.calculate_outlined, size: 15),
+                    label: const Text('GST Calc'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _openCalculator(forDiscount: true),
+                    icon: const Icon(Icons.percent, size: 15),
+                    label: const Text('Disc Calc'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      initialValue: _draftUnit,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Unit',
+                        isDense: true,
+                      ),
+                      items: _units
+                          .map(
+                            (u) => DropdownMenuItem(value: u, child: Text(u)),
+                          )
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) setState(() => _draftUnit = v);
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _mrpCtrl,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      decoration: const InputDecoration(
+                        labelText: 'MRP (₹)',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _tagCtrl,
+                      decoration: InputDecoration(
+                        labelText: _useItemTag ? 'Item Tag' : 'Item Code',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _descCtrl,
+                onSubmitted: (_) => _addDraftLine(),
+                decoration: const InputDecoration(
+                  labelText: 'Description / Size',
+                  isDense: true,
+                ),
+              ),
+            ] else
+              Row(
+                children: [
+                  _PillToggle<bool>(
+                    value: _useItemTag,
+                    options: const [(true, 'Tag'), (false, 'Code')],
+                    onChanged: (v) => setState(() => _useItemTag = v),
+                  ),
+                  const SizedBox(width: 10),
+                  SizedBox(
+                    width: 90,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: _draftUnit,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Unit',
+                        isDense: true,
+                      ),
+                      items: _units
+                          .map(
+                            (u) => DropdownMenuItem(value: u, child: Text(u)),
+                          )
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) setState(() => _draftUnit = v);
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  SizedBox(
+                    width: 105,
+                    child: TextField(
+                      controller: _mrpCtrl,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      decoration: const InputDecoration(
+                        labelText: 'MRP (₹)',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  SizedBox(
+                    width: 130,
+                    child: TextField(
+                      controller: _tagCtrl,
+                      decoration: InputDecoration(
+                        labelText: _useItemTag ? 'Item Tag' : 'Item Code',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: TextField(
+                      controller: _descCtrl,
+                      onSubmitted: (_) => _addDraftLine(),
+                      decoration: const InputDecoration(
+                        labelText: 'Description / Size',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: () => _openCalculator(forDiscount: false),
+                    icon: const Icon(Icons.calculate_outlined, size: 15),
+                    label: const Text('GST Calc'),
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    onPressed: () => _openCalculator(forDiscount: true),
+                    icon: const Icon(Icons.percent, size: 15),
+                    label: const Text('Disc Calc'),
+                  ),
+                ],
+              ),
             const SizedBox(height: 6),
           ],
         ],
@@ -1647,13 +1875,75 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
 
   // ---------------- 3. Full-Width Ledger Table ----------------
 
-  Widget _buildLedgerTable(BillResult bill) {
+  Widget _buildLedgerTable(BillResult bill, {required bool isCompact}) {
     const headerStyle = TextStyle(
       fontSize: 11,
       fontWeight: FontWeight.w700,
       letterSpacing: 0.4,
       color: ShopBillColors.sidebar,
     );
+
+    if (isCompact) {
+      return Container(
+        margin: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+        decoration: BoxDecoration(
+          color: ShopBillColors.surface,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: ShopBillColors.ledgerBorder),
+        ),
+        child: _cart.isEmpty
+            ? Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 28,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.receipt_long_outlined,
+                      size: 32,
+                      color: ShopBillColors.muted.withAlpha(120),
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Scan a barcode or search an item to start billing',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: ShopBillColors.muted,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: const BoxDecoration(
+                      color: Color(0xFFECEAE2),
+                      borderRadius: BorderRadius.vertical(
+                        top: Radius.circular(10),
+                      ),
+                      border: Border(
+                        bottom: BorderSide(color: ShopBillColors.ledgerBorder),
+                      ),
+                    ),
+                    child: Text('ITEMS (${_cart.length})', style: headerStyle),
+                  ),
+                  for (var i = 0; i < _cart.length; i++) ...[
+                    if (i > 0) const Divider(height: 1),
+                    _buildCompactCartRow(i, _cart[i], bill.lines[i]),
+                  ],
+                ],
+              ),
+      );
+    }
 
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
@@ -1980,384 +2270,654 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
     );
   }
 
-  // ---------------- 4. Calm 2-Column Footer ----------------
-
-  Widget _buildFooter(BillResult bill, int totalQtyMilli) {
-    final shipPaise = _parseShippingPaise();
+  Widget _buildCompactCartRow(int i, CartLineDraft line, LineResult res) {
+    final discLabel = line.discountType == DiscountType.percent
+        ? (line.discountValue == 0
+              ? ''
+              : ' · Disc ${(line.discountValue / 100).toStringAsFixed(1)}%')
+        : (line.discountValue == 0
+              ? ''
+              : ' · Disc ${formatRupees(line.discountValue)}');
+    final meta =
+        '${formatRupees(line.effectiveUnitPricePaise)} / ${line.effectiveUnit}$discLabel';
     return Container(
-      margin: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: ShopBillColors.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: ShopBillColors.ledgerBorder),
-      ),
-      child: Row(
+      color: i.isEven ? ShopBillColors.surface : ShopBillColors.subtleRow,
+      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Left: Payment + lightweight option links
-          Expanded(
-            flex: 3,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _buildPaymentRow(0, bill.grandTotalPaise),
-                if (_showSplitPay) ...[
-                  const SizedBox(height: 8),
-                  _buildPaymentRow(1, 0),
-                ],
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 4,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    _OptionLink(
-                      label: _showSplitPay
-                          ? 'Remove 2nd payment'
-                          : '+ Split payment',
-                      active: _showSplitPay,
-                      onTap: () =>
-                          setState(() => _showSplitPay = !_showSplitPay),
-                    ),
-                    _OptionLink(
-                      label: _showAddlDiscount ? '− Discount' : '+ Discount',
-                      active: _showAddlDiscount,
-                      onTap: () => setState(
-                        () => _showAddlDiscount = !_showAddlDiscount,
-                      ),
-                    ),
-                    _OptionLink(
-                      label: _showShippingCharge ? '− Shipping' : '+ Shipping',
-                      active: _showShippingCharge,
-                      onTap: () => setState(
-                        () => _showShippingCharge = !_showShippingCharge,
-                      ),
-                    ),
-                    _OptionLink(
-                      label: _showNotes ? '− Notes / Terms' : '+ Notes / Terms',
-                      active: _showNotes,
-                      onTap: () => setState(() => _showNotes = !_showNotes),
-                    ),
-                  ],
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '${i + 1}. ${line.product.name}',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontSize: 13.5,
+                  ),
                 ),
-                if (_showAddlDiscount || _showShippingCharge) ...[
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      if (_showAddlDiscount) ...[
-                        SizedBox(
-                          width: 150,
-                          child: TextField(
-                            controller: _billDiscCtrl,
-                            onChanged: (_) => setState(() {}),
-                            decoration: InputDecoration(
-                              labelText: "Add'l Discount",
-                              isDense: true,
-                              suffixText:
-                                  _billDiscountType == DiscountType.percent
-                                  ? '%'
-                                  : '₹',
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        _PillToggle<DiscountType>(
-                          value: _billDiscountType,
-                          options: const [
-                            (DiscountType.amount, '₹'),
-                            (DiscountType.percent, '%'),
-                          ],
-                          onChanged: (v) =>
-                              setState(() => _billDiscountType = v),
-                        ),
-                        const SizedBox(width: 12),
-                      ],
-                      if (_showShippingCharge)
-                        SizedBox(
-                          width: 160,
-                          child: TextField(
-                            controller: _shippingChargeCtrl,
-                            onChanged: (_) => setState(() {}),
-                            keyboardType: const TextInputType.numberWithOptions(
-                              decimal: true,
-                            ),
-                            decoration: const InputDecoration(
-                              labelText: 'Shipping (₹)',
-                              isDense: true,
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-                if (_showNotes) ...[
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _deliveryTermsCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Delivery Terms',
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: _privateRemarksCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Private Remarks (not printed)',
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      SizedBox(
-                        width: 140,
-                        child: TextField(
-                          controller: _refCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Ref No.',
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      SizedBox(
-                        width: 160,
-                        child: DropdownButtonFormField<String>(
-                          initialValue:
-                              _staff.any((u) => u.fullName == _soldByName)
-                              ? _soldByName
-                              : null,
-                          isExpanded: true,
-                          decoration: const InputDecoration(
-                            labelText: 'Sold By',
-                            isDense: true,
-                          ),
-                          items: _staff
-                              .map(
-                                (u) => DropdownMenuItem(
-                                  value: u.fullName,
-                                  child: Text(u.fullName),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: (v) => setState(() => _soldByName = v),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ],
-            ),
+              ),
+              IconButton(
+                tooltip: 'Remove line',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                icon: const Icon(
+                  Icons.close,
+                  size: 16,
+                  color: ShopBillColors.muted,
+                ),
+                onPressed: () => setState(() => _cart.removeAt(i)),
+              ),
+            ],
           ),
-          const SizedBox(width: 24),
-          // Right: Clean Totals Stack
-          SizedBox(
-            width: 260,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _TotalLine('Sub Total', bill.subtotalPaise),
-                if (bill.itemDiscountPaise > 0)
-                  _TotalLine('Item Discount', -bill.itemDiscountPaise),
-                if (bill.billDiscountPaise > 0)
-                  _TotalLine("Add'l Discount", -bill.billDiscountPaise),
-                if (shipPaise > 0) _TotalLine('Shipping', shipPaise),
-                if (_docMode == DocMode.taxInvoice && bill.igstPaise > 0)
-                  _TotalLine('IGST', bill.igstPaise)
-                else if (_docMode == DocMode.taxInvoice &&
-                    (bill.cgstPaise + bill.sgstPaise) > 0) ...[
-                  _TotalLine('CGST', bill.cgstPaise),
-                  _TotalLine('SGST', bill.sgstPaise),
-                ],
-                if (bill.roundOffPaise != 0)
-                  _TotalLine('Round Off', bill.roundOffPaise),
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 6),
-                  child: Divider(height: 1),
+          Text(
+            line.description.isNotEmpty ? '$meta · ${line.description}' : meta,
+            style: const TextStyle(fontSize: 12, color: ShopBillColors.muted),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                icon: const Icon(
+                  Icons.remove_circle_outline,
+                  size: 20,
+                  color: ShopBillColors.muted,
                 ),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text(
-                      'TOTAL',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.4,
-                        color: ShopBillColors.ink,
-                      ),
-                    ),
-                    Text(
-                      formatRupees(bill.grandTotalPaise),
-                      style: tabularNumberStyle.copyWith(
-                        fontSize: 21,
-                        fontWeight: FontWeight.w800,
-                        color: ShopBillColors.sidebar,
-                      ),
-                    ),
-                  ],
+                onPressed: () {
+                  setState(() {
+                    if (line.qtyMilli <= 1000) {
+                      _cart.removeAt(i);
+                    } else {
+                      _cart[i] = line.copyWith(qtyMilli: line.qtyMilli - 1000);
+                    }
+                  });
+                },
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Text(
+                  formatQtyMilli(line.qtyMilli),
+                  style: tabularNumberStyle.copyWith(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 13.5,
+                  ),
                 ),
-              ],
-            ),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                icon: const Icon(
+                  Icons.add_circle_outline,
+                  size: 20,
+                  color: ShopBillColors.sidebar,
+                ),
+                onPressed: () => setState(
+                  () =>
+                      _cart[i] = line.copyWith(qtyMilli: line.qtyMilli + 1000),
+                ),
+              ),
+              const Spacer(),
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: Text(
+                  formatRupees(res.taxablePaise),
+                  style: tabularNumberStyle.copyWith(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 14,
+                    color: ShopBillColors.sidebar,
+                  ),
+                ),
+              ),
+            ],
           ),
         ],
       ),
     );
   }
 
-  Widget _buildPaymentRow(int index, int grandTotalHintPaise) {
-    final isCash = _payModes[index] == PaymentMethod.cash;
-    return Row(
+  // ---------------- 4. Calm 2-Column Footer ----------------
+
+  Widget _buildFooter(
+    BillResult bill,
+    int totalQtyMilli, {
+    required bool isCompact,
+  }) {
+    final shipPaise = _parseShippingPaise();
+    final paymentSection = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SizedBox(
-          width: 118,
-          child: DropdownButtonFormField<PaymentMethod>(
-            initialValue: _payModes[index],
-            isExpanded: true,
-            decoration: InputDecoration(
-              labelText: index == 0 ? 'Payment' : 'Payment 2',
-              isDense: true,
+        _buildPaymentRow(0, bill.grandTotalPaise, isCompact: isCompact),
+        if (_showSplitPay) ...[
+          const SizedBox(height: 8),
+          _buildPaymentRow(1, 0, isCompact: isCompact),
+        ],
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            _OptionLink(
+              label: _showSplitPay ? 'Remove 2nd payment' : '+ Split payment',
+              active: _showSplitPay,
+              onTap: () => setState(() => _showSplitPay = !_showSplitPay),
             ),
-            items: PaymentMethod.values
-                .map(
-                  (m) => DropdownMenuItem(
-                    value: m,
-                    child: Text(m.name.toUpperCase()),
+            _OptionLink(
+              label: _showAddlDiscount ? '− Discount' : '+ Discount',
+              active: _showAddlDiscount,
+              onTap: () =>
+                  setState(() => _showAddlDiscount = !_showAddlDiscount),
+            ),
+            _OptionLink(
+              label: _showShippingCharge ? '− Shipping' : '+ Shipping',
+              active: _showShippingCharge,
+              onTap: () =>
+                  setState(() => _showShippingCharge = !_showShippingCharge),
+            ),
+            _OptionLink(
+              label: _showNotes ? '− Notes / Terms' : '+ Notes / Terms',
+              active: _showNotes,
+              onTap: () => setState(() => _showNotes = !_showNotes),
+            ),
+          ],
+        ),
+        if (_showAddlDiscount || _showShippingCharge) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (_showAddlDiscount) ...[
+                SizedBox(
+                  width: 150,
+                  child: TextField(
+                    controller: _billDiscCtrl,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      labelText: "Add'l Discount",
+                      isDense: true,
+                      suffixText: _billDiscountType == DiscountType.percent
+                          ? '%'
+                          : '₹',
+                    ),
                   ),
-                )
-                .toList(),
-            onChanged: (v) {
-              if (v != null) setState(() => _payModes[index] = v);
-            },
+                ),
+                _PillToggle<DiscountType>(
+                  value: _billDiscountType,
+                  options: const [
+                    (DiscountType.amount, '₹'),
+                    (DiscountType.percent, '%'),
+                  ],
+                  onChanged: (v) => setState(() => _billDiscountType = v),
+                ),
+              ],
+              if (_showShippingCharge)
+                SizedBox(
+                  width: 160,
+                  child: TextField(
+                    controller: _shippingChargeCtrl,
+                    onChanged: (_) => setState(() {}),
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'Shipping (₹)',
+                      isDense: true,
+                    ),
+                  ),
+                ),
+            ],
           ),
-        ),
-        const SizedBox(width: 8),
-        SizedBox(
-          width: 145,
-          child: TextField(
-            controller: _payAmtCtrls[index],
-            onChanged: (_) => setState(() {}),
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: InputDecoration(
-              labelText: 'Amount (₹)',
-              hintText: index == 0
-                  ? formatRupees(grandTotalHintPaise, includeSymbol: false)
-                  : '0',
-              isDense: true,
-            ),
-          ),
-        ),
-        if (!isCash || _payTxnCtrls[index].text.isNotEmpty) ...[
-          const SizedBox(width: 8),
-          Expanded(
-            child: TextField(
-              controller: _payTxnCtrls[index],
+        ],
+        if (_showNotes) ...[
+          const SizedBox(height: 8),
+          if (isCompact) ...[
+            TextField(
+              controller: _deliveryTermsCtrl,
               decoration: const InputDecoration(
-                labelText: 'Txn. / Ref ID',
+                labelText: 'Delivery Terms',
                 isDense: true,
               ),
             ),
-          ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _privateRemarksCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Private Remarks (not printed)',
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _refCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Ref No.',
+                      isDense: true,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    initialValue: _staff.any((u) => u.fullName == _soldByName)
+                        ? _soldByName
+                        : null,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Sold By',
+                      isDense: true,
+                    ),
+                    items: _staff
+                        .map(
+                          (u) => DropdownMenuItem(
+                            value: u.fullName,
+                            child: Text(u.fullName),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setState(() => _soldByName = v),
+                  ),
+                ),
+              ],
+            ),
+          ] else
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _deliveryTermsCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Delivery Terms',
+                      isDense: true,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _privateRemarksCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Private Remarks (not printed)',
+                      isDense: true,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 140,
+                  child: TextField(
+                    controller: _refCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Ref No.',
+                      isDense: true,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 160,
+                  child: DropdownButtonFormField<String>(
+                    initialValue: _staff.any((u) => u.fullName == _soldByName)
+                        ? _soldByName
+                        : null,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Sold By',
+                      isDense: true,
+                    ),
+                    items: _staff
+                        .map(
+                          (u) => DropdownMenuItem(
+                            value: u.fullName,
+                            child: Text(u.fullName),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setState(() => _soldByName = v),
+                  ),
+                ),
+              ],
+            ),
         ],
+      ],
+    );
+
+    final totalsSection = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _TotalLine('Sub Total', bill.subtotalPaise),
+        if (bill.itemDiscountPaise > 0)
+          _TotalLine('Item Discount', -bill.itemDiscountPaise),
+        if (bill.billDiscountPaise > 0)
+          _TotalLine("Add'l Discount", -bill.billDiscountPaise),
+        if (shipPaise > 0) _TotalLine('Shipping', shipPaise),
+        if (_docMode == DocMode.taxInvoice && bill.igstPaise > 0)
+          _TotalLine('IGST', bill.igstPaise)
+        else if (_docMode == DocMode.taxInvoice &&
+            (bill.cgstPaise + bill.sgstPaise) > 0) ...[
+          _TotalLine('CGST', bill.cgstPaise),
+          _TotalLine('SGST', bill.sgstPaise),
+        ],
+        if (bill.roundOffPaise != 0)
+          _TotalLine('Round Off', bill.roundOffPaise),
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 6),
+          child: Divider(height: 1),
+        ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text(
+              'TOTAL',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.4,
+                color: ShopBillColors.ink,
+              ),
+            ),
+            Text(
+              formatRupees(bill.grandTotalPaise),
+              style: tabularNumberStyle.copyWith(
+                fontSize: 21,
+                fontWeight: FontWeight.w800,
+                color: ShopBillColors.sidebar,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+
+    return Container(
+      margin: EdgeInsets.fromLTRB(
+        isCompact ? 12 : 16,
+        10,
+        isCompact ? 12 : 16,
+        isCompact ? 4 : 10,
+      ),
+      padding: EdgeInsets.all(isCompact ? 12 : 14),
+      decoration: BoxDecoration(
+        color: ShopBillColors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: ShopBillColors.ledgerBorder),
+      ),
+      child: isCompact
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                paymentSection,
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 10),
+                  child: Divider(height: 1),
+                ),
+                totalsSection,
+              ],
+            )
+          : Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(flex: 3, child: paymentSection),
+                const SizedBox(width: 24),
+                SizedBox(width: 260, child: totalsSection),
+              ],
+            ),
+    );
+  }
+
+  Widget _buildPaymentRow(
+    int index,
+    int grandTotalHintPaise, {
+    required bool isCompact,
+  }) {
+    final isCash = _payModes[index] == PaymentMethod.cash;
+    final showTxn = !isCash || _payTxnCtrls[index].text.isNotEmpty;
+    final modeField = DropdownButtonFormField<PaymentMethod>(
+      initialValue: _payModes[index],
+      isExpanded: true,
+      decoration: InputDecoration(
+        labelText: index == 0 ? 'Payment' : 'Payment 2',
+        isDense: true,
+      ),
+      items: PaymentMethod.values
+          .map(
+            (m) =>
+                DropdownMenuItem(value: m, child: Text(m.name.toUpperCase())),
+          )
+          .toList(),
+      onChanged: (v) {
+        if (v != null) setState(() => _payModes[index] = v);
+      },
+    );
+    final amtField = TextField(
+      controller: _payAmtCtrls[index],
+      onChanged: (_) => setState(() {}),
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      decoration: InputDecoration(
+        labelText: 'Amount (₹)',
+        hintText: index == 0
+            ? formatRupees(grandTotalHintPaise, includeSymbol: false)
+            : '0',
+        isDense: true,
+      ),
+    );
+    final txnField = TextField(
+      controller: _payTxnCtrls[index],
+      decoration: const InputDecoration(
+        labelText: 'Txn. / Ref ID',
+        isDense: true,
+      ),
+    );
+    if (isCompact) {
+      return Column(
+        children: [
+          Row(
+            children: [
+              Expanded(child: modeField),
+              const SizedBox(width: 8),
+              Expanded(child: amtField),
+            ],
+          ),
+          if (showTxn) ...[const SizedBox(height: 8), txnField],
+        ],
+      );
+    }
+    return Row(
+      children: [
+        SizedBox(width: 118, child: modeField),
+        const SizedBox(width: 8),
+        SizedBox(width: 145, child: amtField),
+        if (showTxn) ...[const SizedBox(width: 8), Expanded(child: txnField)],
       ],
     );
   }
 
   // ---------------- 5. Sticky Bottom Action Bar ----------------
 
-  Widget _buildActionBar(int totalQtyMilli, int balancePaise) {
+  Widget _buildActionBar(
+    int totalQtyMilli,
+    int balancePaise, {
+    required bool isCompact,
+  }) {
+    final toolIcons = <Widget>[
+      IconButton(
+        tooltip: 'Calculator',
+        visualDensity: isCompact
+            ? VisualDensity.compact
+            : VisualDensity.standard,
+        icon: const Icon(Icons.calculate_outlined, size: 20),
+        onPressed: () => _openCalculator(forDiscount: false),
+      ),
+      IconButton(
+        tooltip: 'Camera Scan',
+        visualDensity: isCompact
+            ? VisualDensity.compact
+            : VisualDensity.standard,
+        icon: const Icon(Icons.qr_code_scanner, size: 20),
+        onPressed: _openCameraScanner,
+      ),
+      IconButton(
+        tooltip: _cart.isNotEmpty
+            ? 'Hold Current Bill'
+            : 'Recall Held Bill (${_heldBills.length})',
+        visualDensity: isCompact
+            ? VisualDensity.compact
+            : VisualDensity.standard,
+        icon: Badge(
+          isLabelVisible: _heldBills.isNotEmpty,
+          label: Text('${_heldBills.length}'),
+          child: const Icon(Icons.pan_tool_outlined, size: 20),
+        ),
+        onPressed: _cart.isNotEmpty ? _holdCurrentBill : _recallHeldBill,
+      ),
+      IconButton(
+        tooltip: 'Refresh Data',
+        visualDensity: isCompact
+            ? VisualDensity.compact
+            : VisualDensity.standard,
+        icon: const Icon(Icons.refresh, size: 20),
+        onPressed: _loadData,
+      ),
+    ];
+    final qtyText = Text(
+      'Qty: ${formatQtyMilli(totalQtyMilli)}',
+      style: tabularNumberStyle.copyWith(
+        fontSize: 13,
+        color: ShopBillColors.muted,
+        fontWeight: FontWeight.w600,
+      ),
+    );
+    final balanceText = (_cart.isNotEmpty && balancePaise != 0)
+        ? Text(
+            balancePaise > 0
+                ? 'Due: ${formatRupees(balancePaise)}'
+                : 'Change: ${formatRupees(-balancePaise)}',
+            style: tabularNumberStyle.copyWith(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w700,
+              color: balancePaise > 0
+                  ? ShopBillColors.dangerInk
+                  : ShopBillColors.primary,
+            ),
+          )
+        : null;
+    final saveBtn = SizedBox(
+      height: 44,
+      child: OutlinedButton.icon(
+        onPressed: (_cart.isEmpty || _saving)
+            ? null
+            : () => _saveBill(printAfter: false),
+        icon: const Icon(Icons.save_outlined, size: 18),
+        label: const Text('Save'),
+      ),
+    );
+    final savePrintBtn = SizedBox(
+      height: 44,
+      child: FilledButton.icon(
+        onPressed: (_cart.isEmpty || _saving)
+            ? null
+            : () => _saveBill(printAfter: true),
+        style: FilledButton.styleFrom(
+          backgroundColor: ShopBillColors.cta,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+        ),
+        icon: const Icon(Icons.print_outlined, size: 18),
+        label: const Text('Save & Print'),
+      ),
+    );
+    final whatsAppBtn = isCompact
+        ? SizedBox(
+            width: 44,
+            height: 44,
+            child: IconButton.outlined(
+              tooltip: 'Save & Send on WhatsApp',
+              style: IconButton.styleFrom(
+                foregroundColor: ShopBillColors.primary,
+                side: const BorderSide(color: ShopBillColors.primary),
+              ),
+              onPressed: (_cart.isEmpty || _saving)
+                  ? null
+                  : _saveAndSendWhatsApp,
+              icon: const Icon(Icons.chat_outlined, size: 20),
+            ),
+          )
+        : SizedBox(
+            height: 44,
+            child: OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: ShopBillColors.primary,
+                side: const BorderSide(color: ShopBillColors.primary),
+              ),
+              onPressed: (_cart.isEmpty || _saving)
+                  ? null
+                  : _saveAndSendWhatsApp,
+              icon: const Icon(Icons.chat_outlined, size: 18),
+              label: const Text('WhatsApp'),
+            ),
+          );
+
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      padding: EdgeInsets.symmetric(
+        horizontal: isCompact ? 12 : 16,
+        vertical: isCompact ? 8 : 10,
+      ),
       decoration: const BoxDecoration(
         color: ShopBillColors.surface,
         border: Border(top: BorderSide(color: ShopBillColors.ledgerBorder)),
       ),
-      child: Row(
-        children: [
-          IconButton(
-            tooltip: 'Calculator',
-            icon: const Icon(Icons.calculate_outlined, size: 20),
-            onPressed: () => _openCalculator(forDiscount: false),
-          ),
-          IconButton(
-            tooltip: 'Camera Scan',
-            icon: const Icon(Icons.qr_code_scanner, size: 20),
-            onPressed: _openCameraScanner,
-          ),
-          IconButton(
-            tooltip: _cart.isNotEmpty
-                ? 'Hold Current Bill'
-                : 'Recall Held Bill (${_heldBills.length})',
-            icon: Badge(
-              isLabelVisible: _heldBills.isNotEmpty,
-              label: Text('${_heldBills.length}'),
-              child: const Icon(Icons.pan_tool_outlined, size: 20),
-            ),
-            onPressed: _cart.isNotEmpty ? _holdCurrentBill : _recallHeldBill,
-          ),
-          IconButton(
-            tooltip: 'Refresh Data',
-            icon: const Icon(Icons.refresh, size: 20),
-            onPressed: _loadData,
-          ),
-          const SizedBox(width: 8),
-          Text(
-            'Qty: ${formatQtyMilli(totalQtyMilli)}',
-            style: tabularNumberStyle.copyWith(
-              fontSize: 13,
-              color: ShopBillColors.muted,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const Spacer(),
-          if (_cart.isNotEmpty && balancePaise != 0)
-            Padding(
-              padding: const EdgeInsets.only(right: 14),
-              child: Text(
-                balancePaise > 0
-                    ? 'Due: ${formatRupees(balancePaise)}'
-                    : 'Change: ${formatRupees(-balancePaise)}',
-                style: tabularNumberStyle.copyWith(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w700,
-                  color: balancePaise > 0
-                      ? ShopBillColors.dangerInk
-                      : ShopBillColors.primary,
+      child: isCompact
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    ...toolIcons,
+                    const Spacer(),
+                    if (balanceText != null) ...[
+                      balanceText,
+                      const SizedBox(width: 8),
+                    ],
+                    qtyText,
+                  ],
                 ),
-              ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(child: saveBtn),
+                    const SizedBox(width: 8),
+                    Expanded(child: savePrintBtn),
+                    const SizedBox(width: 8),
+                    whatsAppBtn,
+                  ],
+                ),
+              ],
+            )
+          : Row(
+              children: [
+                ...toolIcons,
+                const SizedBox(width: 8),
+                qtyText,
+                const Spacer(),
+                if (balanceText != null)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 14),
+                    child: balanceText,
+                  ),
+                saveBtn,
+                const SizedBox(width: 10),
+                whatsAppBtn,
+                const SizedBox(width: 10),
+                savePrintBtn,
+              ],
             ),
-          SizedBox(
-            height: 44,
-            child: OutlinedButton.icon(
-              onPressed: (_cart.isEmpty || _saving)
-                  ? null
-                  : () => _saveBill(printAfter: false),
-              icon: const Icon(Icons.save_outlined, size: 18),
-              label: const Text('Save'),
-            ),
-          ),
-          const SizedBox(width: 10),
-          SizedBox(
-            height: 44,
-            child: FilledButton.icon(
-              onPressed: (_cart.isEmpty || _saving)
-                  ? null
-                  : () => _saveBill(printAfter: true),
-              style: FilledButton.styleFrom(
-                backgroundColor: ShopBillColors.cta,
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-              ),
-              icon: const Icon(Icons.print_outlined, size: 18),
-              label: const Text('Save & Print'),
-            ),
-          ),
-        ],
-      ),
     );
   }
 }
