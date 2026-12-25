@@ -95,7 +95,12 @@ Deno.serve(async (req) => {
 
   const body = await req.json().catch(() => ({}));
   const action = String(body.action ?? "activate");
-  if (action !== "activate" && action !== "transfer" && action !== "activate_key") {
+  if (
+    action !== "activate" &&
+    action !== "transfer" &&
+    action !== "activate_key" &&
+    action !== "allocate_series"
+  ) {
     return json({ error: "Invalid action" }, 400);
   }
 
@@ -105,6 +110,7 @@ Deno.serve(async (req) => {
   const platform = String(body.platform ?? "android").trim().toLowerCase();
   const deviceLabel = String(body.device_label ?? "").trim();
   const oldDeviceId = String(body.old_device_id ?? "").trim();
+  const excludeSeries = String(body.exclude_series ?? "").trim().toUpperCase();
 
   if (!licenseKey || !deviceId) return json({ error: "license_key and device_id required" }, 400);
   if (action === "activate_key" && !activationKey) {
@@ -115,7 +121,7 @@ Deno.serve(async (req) => {
   }
 
   let callerEmail = "";
-  if (action !== "activate_key") {
+  if (action !== "activate_key" && !(action === "allocate_series" && activationKey)) {
     const authHeader = req.headers.get("Authorization") ?? "";
     if (!authHeader.startsWith("Bearer ")) return json({ error: "Missing auth token" }, 401);
     const userClient = createClient(supabaseUrl, anonKey, {
@@ -125,10 +131,45 @@ Deno.serve(async (req) => {
     if (userErr || !userRes.user?.email) {
       return json({ error: "Invalid or expired email verification session" }, 401);
     }
+    if (!userRes.user.email_confirmed_at) {
+      return json({ error: "Email address not confirmed." }, 403);
+    }
     callerEmail = userRes.user.email.toLowerCase();
   }
 
   const admin = createClient(supabaseUrl, serviceKey);
+
+  // Atomic DB-backed rate limiting by IP and serial (no permanent lockouts).
+  const clientIp =
+    (req.headers.get("cf-connecting-ip") ??
+      req.headers.get("x-forwarded-for")?.split(",")[0] ??
+      "unknown").trim();
+  for (const [bucket, maxAttempts] of [
+    [`ip:${clientIp}`, 20],
+    [`serial:${licenseKey}`, 10],
+  ] as const) {
+    const { data: retryAfter, error: rlErr } = await admin.rpc(
+      "consume_license_rate_limit",
+      { p_bucket: bucket, p_max_attempts: maxAttempts, p_window_seconds: 900 },
+    );
+    if (rlErr) return json({ error: "Rate limit check failed" }, 500);
+    if (typeof retryAfter === "number" && retryAfter > 0) {
+      return new Response(
+        JSON.stringify({
+          error: `Too many attempts. Try again in ${retryAfter} seconds.`,
+          retry_after_seconds: retryAfter,
+        }),
+        {
+          status: 429,
+          headers: {
+            "Content-Type": "application/json",
+            "Retry-After": String(retryAfter),
+          },
+        },
+      );
+    }
+  }
+
   const { data: lic, error: licErr } = await admin
     .from("licenses")
     .select("*")
@@ -137,13 +178,12 @@ Deno.serve(async (req) => {
 
   if (licErr) return json({ error: "Failed to load license" }, 500);
   if (!lic) {
-    return action === "activate_key"
+    return (action === "activate_key" || action === "allocate_series")
       ? json({ error: "Invalid serial or activation key." }, 403)
       : json({ error: "License key not found" }, 404);
   }
 
-  if (action === "activate_key") {
-    // shortcut: relies on high-entropy keys (no DB rate limit table yet); add per-IP throttling if abused.
+  if (action === "activate_key" || (action === "allocate_series" && activationKey)) {
     const expectedHash = String(lic.activation_key_hash ?? "").trim().toLowerCase();
     const gotHash = await sha256Hex(activationKey);
     if (!expectedHash || !timingSafeEqualHex(expectedHash, gotHash)) {
@@ -161,6 +201,35 @@ Deno.serve(async (req) => {
   }
   if (lic.plan === "mobile_only" && platform !== "android") {
     return json({ error: "Mobile Only license cannot be activated on desktop." }, 403);
+  }
+
+  if (action === "allocate_series") {
+    const { data: usedRows, error: usedErr } = await admin
+      .from("device_series")
+      .select("device_id, series_code")
+      .eq("license_id", lic.id);
+    if (usedErr) return json({ error: "Failed to load device series" }, 500);
+    const existingRow = (usedRows ?? []).find((r) => r.device_id === deviceId);
+    if (existingRow && existingRow.series_code !== excludeSeries) {
+      return json({ series_code: existingRow.series_code });
+    }
+    const used = new Set((usedRows ?? []).map((r) => String(r.series_code).toUpperCase()));
+    if (excludeSeries) used.add(excludeSeries);
+    const candidates: string[] = [];
+    for (let c = 65; c <= 90; c++) candidates.push(String.fromCharCode(c));
+    for (let c = 65; c <= 90; c++) {
+      for (let d = 1; d <= 9; d++) candidates.push(`${String.fromCharCode(c)}${d}`);
+    }
+    const nextCode = candidates.find((code) => !used.has(code));
+    if (!nextCode) return json({ error: "No unused series codes left" }, 409);
+    const { error: upErr } = await admin
+      .from("device_series")
+      .upsert(
+        { license_id: lic.id, device_id: deviceId, series_code: nextCode },
+        { onConflict: "license_id,device_id" },
+      );
+    if (upErr) return json({ error: "Failed to allocate series code" }, 500);
+    return json({ series_code: nextCode });
   }
 
   // Atomically claim owner_email on first Email OTP activation to prevent concurrent overwrite.
@@ -221,36 +290,23 @@ Deno.serve(async (req) => {
     if (oldDeviceId === deviceId) {
       return json({ error: "New device must differ from old device." }, 400);
     }
-    if (!existing.some((d) => d.device_id === oldDeviceId)) {
-      return json({ error: "Old device is not registered on this license" }, 404);
-    }
-    const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-    const { count, error: countErr } = await admin
-      .from("license_transfers")
-      .select("id", { count: "exact", head: true })
-      .eq("license_id", lic.id)
-      .gte("transferred_at", since);
-    if (countErr) return json({ error: "Failed to check transfer quota" }, 500);
-    if ((count ?? 0) >= MAX_TRANSFERS_PER_30_DAYS) {
-      return json({ error: "Transfer limit reached (max 2 transfers per 30 days). Contact support." }, 429);
-    }
-    const { error: delErr } = await admin
-      .from("license_devices")
-      .delete()
-      .eq("license_id", lic.id)
-      .eq("device_id", oldDeviceId);
-    if (delErr) return json({ error: "Failed to remove old device" }, 500);
-    const { error: upsertErr } = await admin.from("license_devices").upsert(
-      { license_id: lic.id, device_id: deviceId, platform, device_label: deviceLabel, last_activated_at: new Date().toISOString() },
-      { onConflict: "license_id,device_id" },
-    );
-    if (upsertErr) return json({ error: "Failed to register new device" }, 500);
-    const { error: logErr } = await admin.from("license_transfers").insert({
-      license_id: lic.id,
-      old_device_id: oldDeviceId,
-      new_device_id: deviceId,
+    const { error: txErr } = await admin.rpc("atomic_transfer_license", {
+      p_license_id: lic.id,
+      p_old_device_id: oldDeviceId,
+      p_new_device_id: deviceId,
+      p_platform: platform,
+      p_device_label: deviceLabel,
+      p_max_transfers: MAX_TRANSFERS_PER_30_DAYS,
     });
-    if (logErr) return json({ error: "Failed to record transfer" }, 500);
+    if (txErr) {
+      if (txErr.message?.includes("TRANSFER_LIMIT")) {
+        return json({ error: "Transfer limit reached (max 2 transfers per 30 days). Contact support." }, 429);
+      }
+      if (txErr.message?.includes("OLD_DEVICE_NOT_FOUND")) {
+        return json({ error: "Old device is not registered on this license" }, 404);
+      }
+      return json({ error: "Transfer failed" }, 500);
+    }
   } else if (alreadyBound) {
     const { error: updErr } = await admin
       .from("license_devices")

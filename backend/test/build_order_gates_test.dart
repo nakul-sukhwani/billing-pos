@@ -122,6 +122,7 @@ void main() {
             password: 'ValidPassword#1',
             targetDbFilePath: p.join(tmp.path, 'db.sqlite'),
             targetMediaDirPath: p.join(tmp.path, 'media'),
+            targetEncryptionKeyHex: SecurityCrypto.generateDatabaseKeyHex(),
           ),
           throwsFormatException,
         );
@@ -307,7 +308,7 @@ void main() {
             refundMethod: 'cash',
             restoreStock: false,
           );
-          expect(cn.noteNumber.startsWith('CN-'), isTrue);
+          expect(cn.noteNumber.startsWith('CNA-'), isTrue);
           expect((await store.getInvoiceById(inv1.id))!.grandTotalPaise, 37800);
 
           final dn = await store.issueDebitNote(
@@ -317,7 +318,7 @@ void main() {
             taxablePaise: 1000,
             gstPaise: 50,
           );
-          expect(dn.noteNumber.startsWith('DN-'), isTrue);
+          expect(dn.noteNumber.startsWith('DNA-'), isTrue);
           expect(dn.totalPaise, 1050);
 
           // Gate 11: Hand-calculated Daily, Monthly & Profit report totals

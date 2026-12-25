@@ -11,8 +11,15 @@ import 'package:drift/drift.dart' show Variable;
 import '../database/app_database.dart';
 
 class SyncException implements Exception {
-  const SyncException(this.message);
+  const SyncException(this.message, {this.statusCode});
   final String message;
+  final int? statusCode;
+
+  bool get isUnauthorized => statusCode == 401;
+  bool get isForbidden => statusCode == 403;
+  bool get isConflict => statusCode == 409;
+  bool get isRetryable =>
+      statusCode == null || statusCode! >= 500 || statusCode == 429;
 
   @override
   String toString() => message;
@@ -46,6 +53,20 @@ class SupabaseSession {
   );
 }
 
+class NegativeStockAlert {
+  const NegativeStockAlert({
+    required this.productId,
+    required this.productName,
+    required this.stockMilli,
+    required this.invoiceNumbers,
+  });
+
+  final String productId;
+  final String productName;
+  final int stockMilli;
+  final List<String> invoiceNumbers;
+}
+
 class SyncReport {
   const SyncReport({
     required this.shopId,
@@ -53,6 +74,9 @@ class SyncReport {
     required this.pulledCount,
     required this.syncedAt,
     required this.tablesSynced,
+    this.lastServerSeq = 0,
+    this.negativeStockAlerts = const [],
+    this.conflicts = const [],
   });
 
   final String shopId;
@@ -60,6 +84,9 @@ class SyncReport {
   final int pulledCount;
   final String syncedAt;
   final int tablesSynced;
+  final int lastServerSeq;
+  final List<NegativeStockAlert> negativeStockAlerts;
+  final List<String> conflicts;
 }
 
 class _SyncTable {
@@ -81,7 +108,6 @@ const List<_SyncTable> _syncTables = [
   _SyncTable('products'),
   _SyncTable('customers'),
   _SyncTable('templates'),
-  _SyncTable('document_sequences'),
   _SyncTable('invoices', appendOnly: true),
   _SyncTable('invoice_items', appendOnly: true),
   _SyncTable('payments', appendOnly: true),
@@ -98,6 +124,7 @@ const List<_SyncTable> _syncTables = [
 bool _isLocalOnlySettingKey(String key) =>
     key.startsWith('supabase_') ||
     key.startsWith('sync_') ||
+    key.startsWith('license_') ||
     key == 'backup_folder';
 
 class SupabaseSyncService {
@@ -105,6 +132,7 @@ class SupabaseSyncService {
     required this.projectUrl,
     required this.anonKey,
     HttpClient? httpClient,
+    this.retryBaseDelay = const Duration(milliseconds: 400),
   }) : _client = httpClient ?? HttpClient() {
     _client.connectionTimeout = const Duration(seconds: 15);
   }
@@ -112,6 +140,7 @@ class SupabaseSyncService {
   final String projectUrl;
   final String anonKey;
   final HttpClient _client;
+  final Duration retryBaseDelay;
 
   String get _baseUrl {
     final trimmed = projectUrl.trim();
@@ -129,27 +158,53 @@ class SupabaseSyncService {
     Object? body,
     Map<String, String> extraHeaders = const {},
   }) async {
-    final uri = Uri.parse('$_baseUrl$pathAndQuery');
-    final req = await _client.openUrl(method, uri);
-    req.headers.set('apikey', anonKey.trim());
-    req.headers.set('Content-Type', 'application/json');
-    req.headers.set('Accept', 'application/json');
-    if (bearerToken != null && bearerToken.isNotEmpty) {
-      req.headers.set('Authorization', 'Bearer $bearerToken');
+    const maxAttempts = 3;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        final uri = Uri.parse('$_baseUrl$pathAndQuery');
+        final req = await _client.openUrl(method, uri);
+        req.headers.set('apikey', anonKey.trim());
+        req.headers.set('Content-Type', 'application/json');
+        req.headers.set('Accept', 'application/json');
+        if (bearerToken != null && bearerToken.isNotEmpty) {
+          req.headers.set('Authorization', 'Bearer $bearerToken');
+        }
+        extraHeaders.forEach(req.headers.set);
+        if (body != null) {
+          req.write(jsonEncode(body));
+        }
+        final res = await req.close();
+        final text = await utf8.decodeStream(res);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          final err = SyncException(
+            'Supabase HTTP ${res.statusCode}: $text',
+            statusCode: res.statusCode,
+          );
+          if (err.isRetryable && attempt < maxAttempts - 1) {
+            if (retryBaseDelay > Duration.zero) {
+              await Future<void>.delayed(retryBaseDelay * (1 << attempt));
+            }
+            continue;
+          }
+          throw err;
+        }
+        if (text.trim().isEmpty) return <String, dynamic>{};
+        final decoded = jsonDecode(text);
+        if (decoded is Map<String, dynamic>) return decoded;
+        return <String, dynamic>{'items': decoded};
+      } on SyncException {
+        rethrow;
+      } on IOException catch (e) {
+        if (attempt < maxAttempts - 1) {
+          if (retryBaseDelay > Duration.zero) {
+            await Future<void>.delayed(retryBaseDelay * (1 << attempt));
+          }
+          continue;
+        }
+        throw SyncException('Network error during sync: $e');
+      }
     }
-    extraHeaders.forEach(req.headers.set);
-    if (body != null) {
-      req.write(jsonEncode(body));
-    }
-    final res = await req.close();
-    final text = await utf8.decodeStream(res);
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw SyncException('Supabase HTTP ${res.statusCode}: $text');
-    }
-    if (text.trim().isEmpty) return <String, dynamic>{};
-    final decoded = jsonDecode(text);
-    if (decoded is Map<String, dynamic>) return decoded;
-    return <String, dynamic>{'items': decoded};
+    throw const SyncException('Sync request failed after retries.');
   }
 
   Future<SupabaseSession> signUp({
@@ -228,20 +283,35 @@ class SupabaseSyncService {
     }
     await _request(
       method: 'POST',
-      pathAndQuery: '/rest/v1/shop_members',
+      pathAndQuery: '/rest/v1/rpc/claim_shop',
       bearerToken: session.accessToken,
-      body: {'user_id': session.userId, 'shop_id': localShopId},
-      extraHeaders: {'Prefer': 'return=minimal'},
+      body: {'target_shop_id': localShopId},
     );
     return localShopId;
   }
 
-  /// Two-way delta sync: pushes local changes first, then pulls remote changes.
+  /// Revokes a staff member's cloud access immediately on the server (keeps old bills).
+  Future<void> revokeShopMember({
+    required SupabaseSession session,
+    required String shopId,
+    required String userId,
+  }) async {
+    await _request(
+      method: 'POST',
+      pathAndQuery: '/rest/v1/rpc/revoke_shop_member',
+      bearerToken: session.accessToken,
+      body: {'target_shop_id': shopId, 'target_user_id': userId},
+    );
+  }
+
+  /// Two-way delta sync: pushes local outbox first, then pulls remote rows
+  /// ordered by monotonic `server_seq > lastServerSeq` (never device clocks).
   Future<SyncReport> syncNow({
     required AppDatabase db,
     required SupabaseSession session,
     required String localShopId,
     required String? lastSyncedAt,
+    int lastServerSeq = 0,
   }) async {
     final cloudShopId = await ensureShopMembership(
       session: session,
@@ -250,66 +320,345 @@ class SupabaseSyncService {
     final startedAt = DateTime.now().toUtc().toIso8601String();
     var pushed = 0;
     var pulled = 0;
+    final conflicts = <String>[];
 
-    // 1. PUSH local rows modified since cursor (parent -> child order)
-    for (final t in _syncTables) {
-      final rows = await _selectChangedLocal(
-        db: db,
-        table: t,
-        lastSyncedAt: lastSyncedAt,
-      );
+    await _ensureOutboxTable(db);
+    await _enqueuePendingChanges(db, lastSyncedAt);
+
+    // 1a. PUSH parent tables from outbox, removing each batch only after server confirms.
+    const pushParents = [
+      'shops',
+      'product_groups',
+      'suppliers',
+      'products',
+      'customers',
+      'templates',
+    ];
+    for (final name in pushParents) {
+      final table = _syncTables.firstWhere((t) => t.name == name);
+      final rows = await _selectPendingOutboxRows(db, table);
       if (rows.isEmpty) continue;
-      // Chunk pushes to stay well within PostgREST payload limits on free tier.
       for (var i = 0; i < rows.length; i += 100) {
         final end = (i + 100) < rows.length ? i + 100 : rows.length;
         final chunk = rows.sublist(i, end);
         await _request(
           method: 'POST',
-          pathAndQuery: '/rest/v1/${t.name}?on_conflict=id',
+          pathAndQuery: '/rest/v1/${table.name}?on_conflict=id',
           bearerToken: session.accessToken,
           body: chunk,
-          extraHeaders: {
+          extraHeaders: const {
             'Prefer': 'resolution=merge-duplicates,return=minimal',
           },
+        );
+        await _deleteOutboxIds(
+          db,
+          table.name,
+          chunk.map((r) => r['id'] as String),
         );
         pushed += chunk.length;
       }
     }
 
-    // 2. PULL remote rows modified since cursor (parent -> child order)
-    final remoteBatches = <(_SyncTable, List<Map<String, dynamic>>)>[];
-    for (final t in _syncTables) {
-      final cursorQuery = (lastSyncedAt == null || lastSyncedAt.isEmpty)
-          ? ''
-          : '&updated_at=gt.${Uri.encodeQueryComponent(lastSyncedAt)}';
-      final res = await _request(
-        method: 'GET',
-        pathAndQuery:
-            '/rest/v1/${t.name}?select=*$cursorQuery&order=updated_at.asc',
-        bearerToken: session.accessToken,
-      );
-      final items = ((res['items'] as List?) ?? const [])
-          .cast<Map<String, dynamic>>()
-          .where(
-            (r) =>
-                !t.isSettings ||
-                !_isLocalOnlySettingKey((r['key'] as String?) ?? ''),
+    // 1b. PUSH each pending sale as one atomic RPC bundle (invoice + items + payments + stock_movements).
+    // On 409 conflict, quarantine ONLY that sale and continue syncing unrelated records.
+    final invTable = _syncTables.firstWhere((t) => t.name == 'invoices');
+    final pendingInvoices = await _selectPendingOutboxRows(db, invTable);
+    final quarantinedInvoiceIds = <String>{};
+    for (final inv in pendingInvoices) {
+      final invId = inv['id'] as String;
+      final invNo = (inv['invoice_number'] as String?) ?? invId;
+      final items = await db
+          .customSelect(
+            'SELECT * FROM invoice_items WHERE invoice_id = ?',
+            variables: [Variable.withString(invId)],
           )
+          .get();
+      final payments = await db
+          .customSelect(
+            'SELECT * FROM payments WHERE invoice_id = ?',
+            variables: [Variable.withString(invId)],
+          )
+          .get();
+      final movements = await db
+          .customSelect(
+            "SELECT * FROM stock_movements WHERE ref_type = 'invoice' AND ref_id = ?",
+            variables: [Variable.withString(invId)],
+          )
+          .get();
+      final itemMaps = items
+          .map((r) => Map<String, dynamic>.from(r.data))
           .toList();
-      if (items.isNotEmpty) {
-        remoteBatches.add((t, items));
+      final payMaps = payments
+          .map((r) => Map<String, dynamic>.from(r.data))
+          .toList();
+      final moveMaps = movements
+          .map((r) => Map<String, dynamic>.from(r.data))
+          .toList();
+
+      try {
+        await _request(
+          method: 'POST',
+          pathAndQuery: '/rest/v1/rpc/push_invoice_bundle',
+          bearerToken: session.accessToken,
+          body: {
+            'p_invoice': inv,
+            'p_items': itemMaps,
+            'p_payments': payMaps,
+            'p_movements': moveMaps,
+          },
+        );
+        await _deleteOutboxIds(db, 'invoices', [invId]);
+        await _deleteOutboxIds(
+          db,
+          'invoice_items',
+          itemMaps.map((r) => r['id'] as String),
+        );
+        await _deleteOutboxIds(
+          db,
+          'payments',
+          payMaps.map((r) => r['id'] as String),
+        );
+        await _deleteOutboxIds(
+          db,
+          'stock_movements',
+          moveMaps.map((r) => r['id'] as String),
+        );
+        pushed += 1 + itemMaps.length + payMaps.length + moveMaps.length;
+      } on SyncException catch (e) {
+        if (!e.isConflict) rethrow;
+        quarantinedInvoiceIds.add(invId);
+        final reason =
+            'Sync conflict on $invNo: duplicate invoice number already exists in cloud. '
+            'Original bill kept locally; ask your CA how to correct a duplicate GST number.';
+        await _quarantineOutboxEntry(
+          db,
+          entityType: 'invoices',
+          entityId: invId,
+          invoiceNumber: invNo,
+          reason: reason,
+        );
+        for (final r in itemMaps) {
+          await _quarantineOutboxEntry(
+            db,
+            entityType: 'invoice_items',
+            entityId: r['id'] as String,
+            invoiceNumber: invNo,
+            reason: reason,
+          );
+        }
+        for (final r in payMaps) {
+          await _quarantineOutboxEntry(
+            db,
+            entityType: 'payments',
+            entityId: r['id'] as String,
+            invoiceNumber: invNo,
+            reason: reason,
+          );
+        }
+        for (final r in moveMaps) {
+          await _quarantineOutboxEntry(
+            db,
+            entityType: 'stock_movements',
+            entityId: r['id'] as String,
+            invoiceNumber: invNo,
+            reason: reason,
+          );
+        }
       }
     }
 
-    if (remoteBatches.isNotEmpty) {
-      await db.transaction(() async {
-        for (final (table, rows) in remoteBatches) {
-          for (final row in rows) {
-            final applied = await _mergeRemoteRow(db, table, row);
-            if (applied) pulled++;
-          }
+    // 1c. PUSH remaining non-invoice outbox tables.
+    const pushTail = [
+      'invoice_items',
+      'payments',
+      'purchases',
+      'purchase_items',
+      'stock_movements',
+      'credit_notes',
+      'debit_notes',
+      'supplier_payments',
+      'expenses',
+      'settings',
+    ];
+    for (final name in pushTail) {
+      final table = _syncTables.firstWhere((t) => t.name == name);
+      final rows = await _selectPendingOutboxRows(db, table);
+      if (rows.isEmpty) continue;
+      for (var i = 0; i < rows.length; i += 100) {
+        final end = (i + 100) < rows.length ? i + 100 : rows.length;
+        final chunk = rows.sublist(i, end);
+        await _request(
+          method: 'POST',
+          pathAndQuery: '/rest/v1/${table.name}?on_conflict=id',
+          bearerToken: session.accessToken,
+          body: chunk,
+          extraHeaders: {
+            'Prefer': table.appendOnly
+                ? 'resolution=ignore-duplicates,return=minimal'
+                : 'resolution=merge-duplicates,return=minimal',
+          },
+        );
+        await _deleteOutboxIds(
+          db,
+          table.name,
+          chunk.map((r) => r['id'] as String),
+        );
+        pushed += chunk.length;
+      }
+    }
+
+    // 2. PULL remote rows with server_seq > lastServerSeq in ascending order, page by page.
+    const pageSize = 200;
+    var maxServerSeq = lastServerSeq;
+    final remoteBatches = <(_SyncTable, List<Map<String, dynamic>>)>[];
+    for (final t in _syncTables) {
+      var pageCursor = lastServerSeq;
+      final collected = <Map<String, dynamic>>[];
+      while (true) {
+        final res = await _request(
+          method: 'GET',
+          pathAndQuery:
+              '/rest/v1/${t.name}?select=*&server_seq=gt.$pageCursor&order=server_seq.asc&limit=$pageSize',
+          bearerToken: session.accessToken,
+        );
+        final page = ((res['items'] as List?) ?? const [])
+            .cast<Map<String, dynamic>>();
+        if (page.isEmpty) break;
+        for (final r in page) {
+          final seq = (r['server_seq'] as num?)?.toInt() ?? 0;
+          if (seq > pageCursor) pageCursor = seq;
+          if (seq > maxServerSeq) maxServerSeq = seq;
         }
-      });
+        collected.addAll(
+          page.where(
+            (r) =>
+                !t.isSettings ||
+                !_isLocalOnlySettingKey((r['key'] as String?) ?? ''),
+          ),
+        );
+        if (page.length < pageSize) break;
+      }
+      if (collected.isNotEmpty) {
+        remoteBatches.add((t, collected));
+      }
+    }
+
+    final byTable = <String, List<Map<String, dynamic>>>{
+      for (final (table, rows) in remoteBatches) table.name: rows,
+    };
+
+    // 2a. Parent tables first
+    const parentOrder = [
+      'shops',
+      'product_groups',
+      'suppliers',
+      'products',
+      'customers',
+      'templates',
+    ];
+    await db.transaction(() async {
+      for (final name in parentOrder) {
+        final rows = byTable[name];
+        if (rows == null || rows.isEmpty) continue;
+        final table = _syncTables.firstWhere((t) => t.name == name);
+        for (final row in rows) {
+          if (await _mergeRemoteRow(db, table, row)) pulled++;
+        }
+      }
+    });
+
+    // 2b. Sync each invoice with its items, payments, and stock movements atomically.
+    final remoteInvoices = byTable['invoices'] ?? const [];
+    final remoteItems = byTable['invoice_items'] ?? const [];
+    final remotePayments = byTable['payments'] ?? const [];
+    final remoteMoves = byTable['stock_movements'] ?? const [];
+    final handledInvoiceIds = <String>{};
+    final handledMoveIds = <String>{};
+
+    final itemTable = _syncTables.firstWhere((t) => t.name == 'invoice_items');
+    final payTable = _syncTables.firstWhere((t) => t.name == 'payments');
+    final moveTable = _syncTables.firstWhere(
+      (t) => t.name == 'stock_movements',
+    );
+
+    for (final inv in remoteInvoices) {
+      final invId = (inv['id'] as String?) ?? '';
+      if (invId.isEmpty) continue;
+      handledInvoiceIds.add(invId);
+      final items = remoteItems
+          .where((r) => r['invoice_id'] == invId)
+          .toList(growable: false);
+      final pays = remotePayments
+          .where((r) => r['invoice_id'] == invId)
+          .toList(growable: false);
+      final moves = remoteMoves
+          .where((r) => r['ref_type'] == 'invoice' && r['ref_id'] == invId)
+          .toList(growable: false);
+      for (final m in moves) {
+        final mid = m['id'] as String?;
+        if (mid != null) handledMoveIds.add(mid);
+      }
+
+      try {
+        var appliedInTx = 0;
+        await db.transaction(() async {
+          if (await _mergeRemoteRow(db, invTable, inv)) appliedInTx++;
+          for (final r in items) {
+            if (await _mergeRemoteRow(db, itemTable, r)) appliedInTx++;
+          }
+          for (final r in pays) {
+            if (await _mergeRemoteRow(db, payTable, r)) appliedInTx++;
+          }
+          for (final r in moves) {
+            if (await _mergeRemoteRow(db, moveTable, r)) appliedInTx++;
+          }
+        });
+        pulled += appliedInTx;
+      } catch (e) {
+        final invNo = (inv['invoice_number'] as String?) ?? invId;
+        conflicts.add(
+          'Invoice $invNo conflict (rolled back invoice, items, payments & stock): $e',
+        );
+      }
+    }
+
+    // 2c. Remaining rows (leftover children for already-synced invoices, purchases, notes, etc.)
+    const tailOrder = [
+      'invoice_items',
+      'payments',
+      'purchases',
+      'purchase_items',
+      'stock_movements',
+      'credit_notes',
+      'debit_notes',
+      'supplier_payments',
+      'expenses',
+      'settings',
+    ];
+    await db.transaction(() async {
+      for (final name in tailOrder) {
+        final rows = byTable[name];
+        if (rows == null || rows.isEmpty) continue;
+        final table = _syncTables.firstWhere((t) => t.name == name);
+        for (final row in rows) {
+          if ((name == 'invoice_items' || name == 'payments') &&
+              handledInvoiceIds.contains(row['invoice_id'])) {
+            continue;
+          }
+          if (name == 'stock_movements' && handledMoveIds.contains(row['id'])) {
+            continue;
+          }
+          if (await _mergeRemoteRow(db, table, row)) pulled++;
+        }
+      }
+    });
+
+    final negativeAlerts = await _findNegativeStockAlerts(db);
+    final quarantined = await listQuarantinedSales(db);
+    for (final q in quarantined) {
+      if (!conflicts.contains(q.conflictReason)) {
+        conflicts.add(q.conflictReason);
+      }
     }
 
     return SyncReport(
@@ -318,7 +667,164 @@ class SupabaseSyncService {
       pulledCount: pulled,
       syncedAt: startedAt,
       tablesSynced: _syncTables.length,
+      lastServerSeq: maxServerSeq,
+      negativeStockAlerts: negativeAlerts,
+      conflicts: conflicts,
     );
+  }
+
+  Future<List<NegativeStockAlert>> _findNegativeStockAlerts(
+    AppDatabase db,
+  ) async {
+    final negProducts = await db
+        .customSelect(
+          'SELECT p.id, p.name, COALESCE(SUM(sm.qty_delta_milli), 0) AS stock_milli '
+          'FROM products p '
+          'LEFT JOIN stock_movements sm ON sm.product_id = p.id AND sm.deleted_at IS NULL '
+          'WHERE p.deleted_at IS NULL '
+          'GROUP BY p.id, p.name '
+          'HAVING COALESCE(SUM(sm.qty_delta_milli), 0) < 0 '
+          'ORDER BY stock_milli ASC, p.name ASC',
+        )
+        .get();
+    final alerts = <NegativeStockAlert>[];
+    for (final r in negProducts) {
+      final pid = r.read<String>('id');
+      final invRows = await db
+          .customSelect(
+            'SELECT DISTINCT i.invoice_number, i.created_at '
+            'FROM invoices i '
+            'JOIN invoice_items ii ON ii.invoice_id = i.id AND ii.deleted_at IS NULL '
+            "WHERE ii.product_id = ? AND i.deleted_at IS NULL AND i.status != 'cancelled' "
+            'ORDER BY i.created_at DESC LIMIT 10',
+            variables: [Variable.withString(pid)],
+          )
+          .get();
+      alerts.add(
+        NegativeStockAlert(
+          productId: pid,
+          productName: r.read<String>('name'),
+          stockMilli: r.read<int>('stock_milli'),
+          invoiceNumbers: invRows
+              .map((ir) => ir.read<String>('invoice_number'))
+              .toList(growable: false),
+        ),
+      );
+    }
+    return alerts;
+  }
+
+  Future<void> _ensureOutboxTable(AppDatabase db) async {
+    await db.customStatement(
+      'CREATE TABLE IF NOT EXISTS sync_outbox ('
+      'entity_type TEXT NOT NULL, '
+      'entity_id TEXT NOT NULL, '
+      "status TEXT NOT NULL DEFAULT 'pending', "
+      "conflict_reason TEXT NOT NULL DEFAULT '', "
+      "invoice_number TEXT NOT NULL DEFAULT '', "
+      'created_at TEXT NOT NULL, '
+      'updated_at TEXT NOT NULL, '
+      'PRIMARY KEY (entity_type, entity_id)'
+      ')',
+    );
+  }
+
+  Future<void> _enqueuePendingChanges(
+    AppDatabase db,
+    String? lastSyncedAt,
+  ) async {
+    final now = DateTime.now().toUtc().toIso8601String();
+    for (final t in _syncTables) {
+      final rows = await _selectChangedLocal(
+        db: db,
+        table: t,
+        lastSyncedAt: lastSyncedAt,
+      );
+      for (final r in rows) {
+        final id = r['id'] as String?;
+        if (id == null || id.isEmpty) continue;
+        final invNo = (r['invoice_number'] as String?) ?? '';
+        await db.customStatement(
+          'INSERT INTO sync_outbox (entity_type, entity_id, status, invoice_number, created_at, updated_at) '
+          "VALUES (?, ?, 'pending', ?, ?, ?) ON CONFLICT(entity_type, entity_id) DO NOTHING",
+          [t.name, id, invNo, now, now],
+        );
+      }
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _selectPendingOutboxRows(
+    AppDatabase db,
+    _SyncTable table,
+  ) async {
+    final rows = await db
+        .customSelect(
+          'SELECT t.* FROM ${table.name} t '
+          'JOIN sync_outbox o ON o.entity_type = ? AND o.entity_id = t.id '
+          "WHERE o.status = 'pending' ORDER BY t.updated_at ASC",
+          variables: [Variable.withString(table.name)],
+        )
+        .get();
+    return rows
+        .map((r) => Map<String, dynamic>.from(r.data))
+        .where(
+          (m) =>
+              !table.isSettings ||
+              !_isLocalOnlySettingKey((m['key'] as String?) ?? ''),
+        )
+        .toList();
+  }
+
+  Future<void> _deleteOutboxIds(
+    AppDatabase db,
+    String entityType,
+    Iterable<String> ids,
+  ) async {
+    for (final id in ids) {
+      await db.customStatement(
+        'DELETE FROM sync_outbox WHERE entity_type = ? AND entity_id = ?',
+        [entityType, id],
+      );
+    }
+  }
+
+  Future<void> _quarantineOutboxEntry(
+    AppDatabase db, {
+    required String entityType,
+    required String entityId,
+    required String invoiceNumber,
+    required String reason,
+  }) async {
+    final now = DateTime.now().toUtc().toIso8601String();
+    await db.customStatement(
+      "UPDATE sync_outbox SET status = 'quarantined', conflict_reason = ?, "
+      'invoice_number = ?, updated_at = ? '
+      'WHERE entity_type = ? AND entity_id = ?',
+      [reason, invoiceNumber, now, entityType, entityId],
+    );
+  }
+
+  Future<
+    List<({String invoiceId, String invoiceNumber, String conflictReason})>
+  >
+  listQuarantinedSales(AppDatabase db) async {
+    await _ensureOutboxTable(db);
+    final rows = await db
+        .customSelect(
+          'SELECT entity_id, invoice_number, conflict_reason FROM sync_outbox '
+          "WHERE entity_type = 'invoices' AND status = 'quarantined' "
+          'ORDER BY updated_at DESC',
+        )
+        .get();
+    return rows
+        .map(
+          (r) => (
+            invoiceId: r.read<String>('entity_id'),
+            invoiceNumber: r.read<String>('invoice_number'),
+            conflictReason: r.read<String>('conflict_reason'),
+          ),
+        )
+        .toList();
   }
 
   Future<List<Map<String, dynamic>>> _selectChangedLocal({
@@ -371,14 +877,39 @@ class SupabaseSyncService {
       if (remoteUpdated.compareTo(localUpdated) <= 0) return false;
     }
 
-    final cols = row.keys.toList();
+    final cols = row.keys.where((k) => k != 'server_seq').toList();
     final placeholders = List.filled(cols.length, '?').join(', ');
-    final args = cols.map((k) => row[k]).toList();
-    final verb = table.appendOnly ? 'INSERT OR IGNORE' : 'INSERT OR REPLACE';
-    await db.customStatement(
-      '$verb INTO ${table.name} (${cols.join(', ')}) VALUES ($placeholders)',
-      args,
-    );
+    final args = <dynamic>[];
+    for (final k in cols) {
+      var val = row[k];
+      if (k == 'created_by' && val is String && val.isNotEmpty) {
+        final u = await db
+            .customSelect(
+              'SELECT 1 FROM users WHERE id = ? LIMIT 1',
+              variables: [Variable.withString(val)],
+            )
+            .get();
+        if (u.isEmpty) val = null;
+      }
+      args.add(val);
+    }
+    if (table.appendOnly) {
+      await db.customStatement(
+        'INSERT INTO ${table.name} (${cols.join(', ')}) VALUES ($placeholders) '
+        'ON CONFLICT(id) DO NOTHING',
+        args,
+      );
+    } else {
+      final updates = cols
+          .where((c) => c != 'id')
+          .map((c) => '$c = excluded.$c')
+          .join(', ');
+      await db.customStatement(
+        'INSERT INTO ${table.name} (${cols.join(', ')}) VALUES ($placeholders) '
+        'ON CONFLICT(id) DO UPDATE SET $updates',
+        args,
+      );
+    }
     return true;
   }
 }

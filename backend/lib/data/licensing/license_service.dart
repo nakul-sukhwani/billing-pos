@@ -63,6 +63,22 @@ class LicenseService {
 
   void close() => _client.close(force: false);
 
+  /// Fetches trusted UTC time from the server's HTTP `Date` header so an honest
+  /// shop with a dead CMOS battery or wrong clock can clear a rollback lock online.
+  Future<DateTime?> fetchServerTimeUtc() async {
+    try {
+      final req = await _client.openUrl('HEAD', Uri.parse(_baseUrl));
+      req.headers.set('apikey', anonKey.trim());
+      final res = await req.close();
+      await res.drain<void>();
+      final dateHdr = res.headers.value(HttpHeaders.dateHeader);
+      if (dateHdr == null || dateHdr.isEmpty) return null;
+      return HttpDate.parse(dateHdr).toUtc();
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<({int status, String body})> _rawRequest({
     required String method,
     required String path,
@@ -150,6 +166,37 @@ class LicenseService {
       token: LicenseToken.fromJson(decoded),
       companyProfile: (profile == null || profile.isEmpty) ? null : profile,
     );
+  }
+
+  /// Registers a second device online once and obtains an unused [series_code]
+  /// (e.g. `B`, `C`) so it never collides with existing devices' invoice numbers.
+  Future<String> allocateSeriesCode({
+    required String licenseKey,
+    required String deviceId,
+    required String platform,
+    String? activationKey,
+    SupabaseSession? session,
+    String excludeSeries = '',
+  }) async {
+    final decoded = await _callActivateRaw(
+      session: session,
+      body: {
+        'action': 'allocate_series',
+        'license_key': licenseKey.trim().toUpperCase(),
+        if (activationKey != null && activationKey.trim().isNotEmpty)
+          'activation_key': activationKey.trim().toUpperCase(),
+        'device_id': deviceId,
+        'platform': platform,
+        if (excludeSeries.trim().isNotEmpty)
+          'exclude_series': excludeSeries.trim().toUpperCase(),
+      },
+    );
+    final code =
+        (decoded['series_code'] as String?)?.trim().toUpperCase() ?? '';
+    if (code.isEmpty) {
+      throw SyncException('Server did not return a device series code.');
+    }
+    return code;
   }
 
   /// Activates [licenseKey] on [deviceId]. Throws [DeviceLimitException] on HTTP 409.

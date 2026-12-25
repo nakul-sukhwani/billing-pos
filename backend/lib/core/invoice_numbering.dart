@@ -10,11 +10,24 @@ String financialYearCode(DateTime date) {
   return '$a$b';
 }
 
-/// Validates and normalizes an invoice series prefix (1–4 ASCII alphanumeric chars).
-String normalizePrefix(String raw, {String fallback = 'PC'}) {
+/// Sanitizes an invoice/document prefix to uppercase ASCII alphanumeric without truncating.
+String sanitizePrefix(String raw, {String fallback = 'PC'}) {
   final clean = raw.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
-  if (clean.isEmpty) return fallback;
-  return clean.length > 4 ? clean.substring(0, 4) : clean;
+  return clean.isEmpty ? fallback : clean;
+}
+
+/// Validates and normalizes an invoice series prefix (1–4 ASCII alphanumeric chars).
+/// Rejects prefixes > 4 chars with [ArgumentError] instead of truncating silently.
+String normalizePrefix(String raw, {String fallback = 'PC'}) {
+  final clean = sanitizePrefix(raw, fallback: fallback);
+  if (clean.length > 4) {
+    throw ArgumentError.value(
+      raw,
+      'prefix',
+      'Prefix "$clean" exceeds 4 characters (CGST Rule 46 16-char limit).',
+    );
+  }
+  return clean;
 }
 
 /// Formats a Rule 46 invoice number guaranteed to be `<= 16` chars,
@@ -63,6 +76,24 @@ const _monthAbbr = [
   'DEC',
 ];
 
+/// Generates the next local series code (`A` -> `B` -> ... -> `Z` -> `A1` -> ...).
+String nextLocalSeriesCode(String current) {
+  final c = current.trim().toUpperCase();
+  if (c.isEmpty) return 'A';
+  if (c.length == 1) {
+    final code = c.codeUnitAt(0);
+    if (code >= 65 && code < 90) {
+      return String.fromCharCode(code + 1);
+    }
+    return 'A1';
+  }
+  final letter = c.codeUnitAt(0);
+  final numPart = int.tryParse(c.substring(1)) ?? 0;
+  if (numPart < 9) return '${String.fromCharCode(letter)}${numPart + 1}';
+  final nextLetter = (letter >= 65 && letter < 90) ? letter + 1 : 65;
+  return '${String.fromCharCode(nextLetter)}1';
+}
+
 /// Renders a HiTech-style sequence pattern supporting tokens:
 /// `PREFIX`, `SEQ`, `FY`, `YYYY`, `YY`, `MMM`, `MM`.
 /// Enforces CGST Rule 46 `<= 16` char cap when [enforceRule46Limit] is true.
@@ -77,7 +108,7 @@ String formatDocumentSequence({
   if (sequence <= 0) {
     throw ArgumentError.value(sequence, 'sequence', 'Must be >= 1');
   }
-  final cleanPrefix = normalizePrefix(prefix, fallback: 'DOC');
+  final cleanPrefix = sanitizePrefix(prefix, fallback: 'DOC');
   final seqStr = sequence.toString().padLeft(minDigits.clamp(1, 8), '0');
   final fy = financialYearCode(date);
   final yyyy = date.year.toString().padLeft(4, '0');

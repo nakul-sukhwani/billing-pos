@@ -356,7 +356,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           controller: pwdCtrl,
           obscureText: true,
           decoration: const InputDecoration(
-            labelText: 'Backup Password (min 8 chars)',
+            labelText: 'Backup Password (10+ chars, Aa1!)',
           ),
         ),
         actions: [
@@ -381,12 +381,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             .first;
         final outFile = p.join(targetDir, 'shopbill-$stamp.sbk');
         const service = BackupService();
+        final keyHex = await SecureKeyStore().getOrCreateDbKeyHex(
+          dbAlreadyExists: true,
+        );
         await service.createEncryptedBackup(
           dbFilePath: widget.env.dbPath,
           mediaDirPath: widget.env.mediaDir,
           outputFilePath: outFile,
           password: pwdCtrl.text,
           deviceId: widget.env.deviceId,
+          encryptionKeyHex: keyHex,
+          liveDb: widget.env.store.db,
         );
         _toast('Encrypted backup created: $outFile');
       } catch (e) {
@@ -424,13 +429,80 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (ok == true) {
       try {
         const service = BackupService();
+        final manifest = await service.inspectBackupManifest(
+          backupFilePath: picked.single.path!,
+          password: pwdCtrl.text,
+        );
+        if (!mounted) return;
+        final createdAt = (manifest['created_at'] as String?) ?? 'Unknown date';
+        final choice = await showDialog<String>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Confirm Restore & Device Role'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Backup date: $createdAt',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Warning: Restoring replaces all current data. Any bills or entries created after this backup date will be permanently lost.',
+                  style: TextStyle(color: ShopBillColors.dangerInk),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'Is this replacing the old device, or adding a second one?',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Both options assign a new invoice series so numbers never collide. A second device must register online once before billing.',
+                  style: TextStyle(fontSize: 12, color: ShopBillColors.muted),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, null),
+                child: const Text('Cancel'),
+              ),
+              OutlinedButton(
+                onPressed: () => Navigator.pop(ctx, 'second'),
+                child: const Text('Adding a Second Device'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, 'replace'),
+                child: const Text('Replacing Old Device'),
+              ),
+            ],
+          ),
+        );
+        if (choice == null || !mounted) return;
+
+        final keyStore = SecureKeyStore();
+        final keyHex = await keyStore.getOrCreateDbKeyHex(
+          dbAlreadyExists: await File(widget.env.dbPath).exists(),
+        );
         await service.restoreEncryptedBackup(
           backupFilePath: picked.single.path!,
           password: pwdCtrl.text,
           targetDbFilePath: widget.env.dbPath,
           targetMediaDirPath: widget.env.mediaDir,
+          targetEncryptionKeyHex: keyHex,
+          closeConnections: () => widget.env.store.db.close(),
         );
-        _toast('Backup restored. Restart ShopBill to reload database cleanly.');
+        final nextCode = nextLocalSeriesCode(widget.env.seriesCode);
+        await keyStore.setSeriesCode(nextCode);
+        await keyStore.setSeriesPendingRegistration(choice == 'second');
+        ref.invalidate(appEnvProvider);
+        _toast(
+          choice == 'second'
+              ? 'Backup restored. Register series online in Settings -> Cloud Sync before billing.'
+              : 'Backup restored on new series $nextCode.',
+        );
       } catch (e) {
         _toast('Restore failed: $e');
       }
@@ -533,7 +605,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           try {
             preview = formatDocumentSequence(
               pattern: patternCtrl.text,
-              prefix: prefixCtrl.text,
+              prefix: '${prefixCtrl.text.trim()}${widget.env.seriesCode}',
               sequence: int.tryParse(nextCtrl.text.trim()) ?? 1,
               date: DateTime.now(),
               minDigits: seq.minDigits,
@@ -1104,7 +1176,57 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           subtitle: Text(
                             '@${u.username} · ${u.role.name.toUpperCase()}',
                           ),
-                          trailing: Text(u.isActive ? 'Active' : 'Disabled'),
+                          trailing:
+                              (isAdmin && u.isActive && u.id != widget.user.id)
+                              ? TextButton(
+                                  style: TextButton.styleFrom(
+                                    foregroundColor: ShopBillColors.dangerInk,
+                                  ),
+                                  onPressed: () async {
+                                    final confirm = await showDialog<bool>(
+                                      context: context,
+                                      builder: (ctx) => AlertDialog(
+                                        title: const Text(
+                                          'Remove Staff Access',
+                                        ),
+                                        content: Text(
+                                          'Disable @${u.username}? They will not be able to log in again. Their name stays on all old bills.',
+                                        ),
+                                        actions: [
+                                          TextButton(
+                                            onPressed: () =>
+                                                Navigator.pop(ctx, false),
+                                            child: const Text('Cancel'),
+                                          ),
+                                          FilledButton(
+                                            style: FilledButton.styleFrom(
+                                              backgroundColor:
+                                                  ShopBillColors.dangerInk,
+                                            ),
+                                            onPressed: () =>
+                                                Navigator.pop(ctx, true),
+                                            child: const Text('Remove staff'),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                    if (confirm != true) return;
+                                    try {
+                                      await widget.env.store.deactivateUser(
+                                        actor: widget.user,
+                                        userId: u.id,
+                                      );
+                                      await _load();
+                                      _toast(
+                                        'Staff removed. Historical bills kept.',
+                                      );
+                                    } catch (e) {
+                                      _toast('Failed: $e');
+                                    }
+                                  },
+                                  child: const Text('Remove staff'),
+                                )
+                              : Text(u.isActive ? 'Active' : 'Disabled'),
                         ),
                       ),
                     ),
@@ -1158,6 +1280,8 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
   String? _lastSyncedAt;
   String? _linkedShopId;
   String? _statusMsg;
+  List<NegativeStockAlert> _negativeAlerts = const [];
+  List<String> _syncConflicts = const [];
   bool _busy = false;
   bool _loading = true;
 
@@ -1267,6 +1391,11 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
     setState(() => _busy = true);
     final svc = SupabaseSyncService(projectUrl: url, anonKey: anon);
     try {
+      final lastSeq =
+          int.tryParse(
+            await widget.env.store.getSetting('sync_last_seq') ?? '',
+          ) ??
+          0;
       SyncReport report;
       try {
         report = await svc.syncNow(
@@ -1274,9 +1403,10 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
           session: session,
           localShopId: widget.shopId,
           lastSyncedAt: _lastSyncedAt,
+          lastServerSeq: lastSeq,
         );
-      } on SyncException {
-        if (session.refreshToken.isEmpty) rethrow;
+      } on SyncException catch (e) {
+        if (!e.isUnauthorized || session.refreshToken.isEmpty) rethrow;
         session = await svc.refreshSession(session);
         await _keyStore.saveSupabaseSession(session);
         report = await svc.syncNow(
@@ -1284,19 +1414,33 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
           session: session,
           localShopId: widget.shopId,
           lastSyncedAt: _lastSyncedAt,
+          lastServerSeq: lastSeq,
         );
       }
       await widget.env.store.setSetting('sync_last_at', report.syncedAt);
+      await widget.env.store.setSetting(
+        'sync_last_seq',
+        '${report.lastServerSeq}',
+      );
       await widget.env.store.setSetting('sync_shop_id', report.shopId);
       if (!mounted) return;
       setState(() {
         _session = session;
         _lastSyncedAt = report.syncedAt;
         _linkedShopId = report.shopId;
+        _negativeAlerts = report.negativeStockAlerts;
+        _syncConflicts = report.conflicts;
       });
       widget.onSynced();
+      final suffix = [
+        if (report.negativeStockAlerts.isNotEmpty)
+          '${report.negativeStockAlerts.length} negative stock alert(s)',
+        if (report.conflicts.isNotEmpty)
+          '${report.conflicts.length} conflict(s)',
+      ].join(' · ');
       _setStatus(
-        'Synced! Pushed ${report.pushedCount} · Pulled ${report.pulledCount} row(s).',
+        'Synced! Pushed ${report.pushedCount} · Pulled ${report.pulledCount} row(s)'
+        '${suffix.isEmpty ? '.' : ' ($suffix).'}',
       );
     } catch (e) {
       _setStatus('Sync failed: $e');
@@ -1306,9 +1450,94 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
     }
   }
 
+  Future<void> _registerSecondDeviceSeries() async {
+    final serialCtrl = TextEditingController();
+    final actCtrl = TextEditingController();
+    final anonCtrl = TextEditingController(
+      text: kDefaultSupabaseAnonKey.isNotEmpty
+          ? kDefaultSupabaseAnonKey
+          : _anonKeyCtrl.text.trim(),
+    );
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Register Device Series Online'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (kDefaultSupabaseAnonKey.isEmpty) ...[
+              TextField(
+                controller: anonCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Supabase Anon Key',
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+            TextField(
+              controller: serialCtrl,
+              textCapitalization: TextCapitalization.characters,
+              decoration: const InputDecoration(labelText: 'Serial Key'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: actCtrl,
+              textCapitalization: TextCapitalization.characters,
+              decoration: const InputDecoration(labelText: 'Activation Key'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Allocate Series'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      setState(() => _busy = true);
+      final url = _urlCtrl.text.trim().isEmpty
+          ? kDefaultSupabaseUrl
+          : _urlCtrl.text.trim();
+      final svc = LicenseService(
+        projectUrl: url,
+        anonKey: anonCtrl.text.trim(),
+      );
+      try {
+        final code = await svc.allocateSeriesCode(
+          licenseKey: serialCtrl.text,
+          activationKey: actCtrl.text,
+          deviceId: widget.env.deviceId,
+          platform: Platform.isAndroid
+              ? 'android'
+              : (Platform.isWindows ? 'windows' : 'linux'),
+          session: _session,
+        );
+        await _keyStore.setSeriesCode(code);
+        await _keyStore.setSeriesPendingRegistration(false);
+        ref.invalidate(appEnvProvider);
+        _setStatus('Registered unique device series: $code');
+      } catch (e) {
+        _setStatus('Series registration failed: $e');
+      } finally {
+        svc.close();
+        if (mounted) setState(() => _busy = false);
+      }
+    }
+    serialCtrl.dispose();
+    actCtrl.dispose();
+    anonCtrl.dispose();
+  }
+
   Future<void> _disconnect() async {
     await _keyStore.clearSupabaseSession();
     await widget.env.store.setSetting('sync_last_at', '');
+    await widget.env.store.setSetting('sync_last_seq', '0');
     await widget.env.store.setSetting('sync_shop_id', '');
     if (!mounted) return;
     setState(() {
@@ -1344,7 +1573,7 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
               ),
               subtitle: Text(
                 '${license.licenseKeyMasked != null ? '${license.licenseKeyMasked} · ' : ''}'
-                '${license.message}\nDevice ID: ${widget.env.deviceId}',
+                '${license.message}\nDevice ID: ${widget.env.deviceId} · Series: ${widget.env.seriesCode}',
               ),
               trailing: OutlinedButton(
                 onPressed: () {
@@ -1358,6 +1587,28 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
                   );
                 },
                 child: const Text('Activate / Move'),
+              ),
+            ),
+          ),
+        if (widget.env.seriesPendingRegistration)
+          Card(
+            color: ShopBillColors.warningBg,
+            margin: const EdgeInsets.only(bottom: 12),
+            child: ListTile(
+              leading: const Icon(
+                Icons.confirmation_number_outlined,
+                color: ShopBillColors.warningInk,
+              ),
+              title: const Text(
+                'Second Device Series Registration Required',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              subtitle: const Text(
+                'Register online once to receive an unused series code before billing.',
+              ),
+              trailing: FilledButton(
+                onPressed: _busy ? null : _registerSecondDeviceSeries,
+                child: const Text('Register Online'),
               ),
             ),
           ),
@@ -1489,6 +1740,54 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
               ),
             ],
           ),
+        ],
+        if (_negativeAlerts.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          for (final alert in _negativeAlerts)
+            Card(
+              color: ShopBillColors.warningBg,
+              margin: const EdgeInsets.only(bottom: 8),
+              child: ListTile(
+                leading: const Icon(
+                  Icons.warning_amber_rounded,
+                  color: ShopBillColors.warningInk,
+                ),
+                title: Text(
+                  'Negative stock: check this item — ${alert.productName} (${formatQtyMilli(alert.stockMilli)})',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: ShopBillColors.warningInk,
+                  ),
+                ),
+                subtitle: Text(
+                  alert.invoiceNumbers.isEmpty
+                      ? 'Reconcile stock or add a purchase entry.'
+                      : 'Invoices: ${alert.invoiceNumbers.join(', ')} (arrange stock or issue a credit note)',
+                ),
+              ),
+            ),
+        ],
+        if (_syncConflicts.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          for (final conflict in _syncConflicts)
+            Card(
+              color: ShopBillColors.dangerBg,
+              margin: const EdgeInsets.only(bottom: 8),
+              child: ListTile(
+                leading: const Icon(
+                  Icons.error_outline,
+                  color: ShopBillColors.dangerInk,
+                ),
+                title: const Text(
+                  'Sync conflict rolled back',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: ShopBillColors.dangerInk,
+                  ),
+                ),
+                subtitle: Text(conflict),
+              ),
+            ),
         ],
         if (_statusMsg != null) ...[
           const SizedBox(height: 12),

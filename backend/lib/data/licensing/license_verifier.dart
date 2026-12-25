@@ -3,6 +3,7 @@
 library;
 
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
 
@@ -19,6 +20,7 @@ const String kDefaultSupabaseAnonKey = String.fromEnvironment(
 );
 
 const int kTrialDays = 7;
+const int kRenewalGraceDays = 7;
 
 enum LicensePlan {
   trial('trial', '7-Day Free Trial'),
@@ -164,6 +166,7 @@ class LicenseStatus {
     this.email,
     this.expiresAt,
     this.trialDaysRemaining = 0,
+    this.inGracePeriod = false,
     this.message = '',
   });
 
@@ -173,12 +176,16 @@ class LicenseStatus {
   final String? email;
   final DateTime? expiresAt;
   final int trialDaysRemaining;
+  final bool inGracePeriod;
   final String message;
 
   bool get canWrite =>
       kind == LicenseStateKind.activePaid ||
       kind == LicenseStateKind.activeTrial;
-  bool get isReadOnly => kind == LicenseStateKind.expired;
+  bool get isReadOnly =>
+      kind == LicenseStateKind.expired ||
+      kind == LicenseStateKind.tampered ||
+      kind == LicenseStateKind.unlicensed;
   bool get canUseCloudSync => canWrite && plan.canUseCloudSync;
 }
 
@@ -186,6 +193,61 @@ class LicenseVerifier {
   LicenseVerifier._();
 
   static final Ed25519 _ed25519 = Ed25519();
+  static final Sha256 _sha256 = Sha256();
+  static final Random _csprng = Random.secure();
+
+  /// Generates a 128-bit CSPRNG license key (32 hex chars in 4-char groups).
+  static String generateRandomKey({String prefix = 'SB'}) {
+    final hex = List<int>.generate(
+      16,
+      (_) => _csprng.nextInt(256),
+    ).map((b) => b.toRadixString(16).padLeft(2, '0')).join().toUpperCase();
+    final groups = <String>[
+      for (var i = 0; i < hex.length; i += 4) hex.substring(i, i + 4),
+    ];
+    return '${prefix.trim().toUpperCase()}-${groups.join('-')}';
+  }
+
+  /// Generates a 128-bit CSPRNG license key (32 hex chars in 4-char groups).
+  static String generateRandomKey({String prefix = 'SB'}) {
+    final hex = List<int>.generate(16, (_) => _csprng.nextInt(256))
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join()
+        .toUpperCase();
+    final groups = <String>[
+      for (var i = 0; i < hex.length; i += 4) hex.substring(i, i + 4),
+    ];
+    return '${prefix.trim().toUpperCase()}-${groups.join('-')}';
+  }
+
+  /// Derives a stable, app-specific device ID by hashing the OS machine identifier
+  /// (`MachineGuid` / `/etc/machine-id`) with a domain salt. Never trusts a keyring copy.
+  static Future<String> deriveDeviceId(String rawMachineId) async {
+    final clean = rawMachineId.trim().toLowerCase();
+    if (clean.isEmpty) {
+      throw ArgumentError('Machine ID must not be empty.');
+    }
+    final digest = await _sha256.hash(utf8.encode('shopbill-dev-v1:$clean'));
+    final hex = digest.bytes
+        .take(8)
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join()
+        .toUpperCase();
+    return 'DEV-$hex';
+  }
+
+  /// Returns `max(wallNowUtc, lastSeenUtc) + monotonicElapsed` so a frozen PC clock
+  /// still advances trial/license time while the app runs.
+  static DateTime computeEffectiveNow({
+    required DateTime wallNowUtc,
+    DateTime? lastSeenUtc,
+    Duration monotonicElapsed = Duration.zero,
+  }) {
+    final wall = wallNowUtc.toUtc();
+    final last = lastSeenUtc?.toUtc();
+    final base = (last != null && last.isAfter(wall)) ? last : wall;
+    return base.add(monotonicElapsed);
+  }
 
   /// Verifies an offline signed token with zero network access.
   static Future<LicenseStatus> verifyOfflineToken({
@@ -194,8 +256,16 @@ class LicenseVerifier {
     String publicKeyB64 = kShopBillLicensePublicKeyB64,
     DateTime? nowUtc,
     DateTime? lastSeenUtc,
+    Duration monotonicElapsed = Duration.zero,
+    Duration gracePeriod = Duration.zero,
+    bool trustedServerTime = false,
   }) async {
     final now = (nowUtc ?? DateTime.now()).toUtc();
+    final effectiveNow = computeEffectiveNow(
+      wallNowUtc: now,
+      lastSeenUtc: lastSeenUtc,
+      monotonicElapsed: monotonicElapsed,
+    );
     if (token.signatureB64.isEmpty) {
       return const LicenseStatus(
         kind: LicenseStateKind.tampered,
@@ -238,19 +308,6 @@ class LicenseVerifier {
       );
     }
 
-    // Gross backwards clock-jump detection (>24 hours).
-    if (lastSeenUtc != null &&
-        now.isBefore(lastSeenUtc.toUtc().subtract(const Duration(hours: 24)))) {
-      return LicenseStatus(
-        kind: LicenseStateKind.tampered,
-        plan: token.payload.plan,
-        licenseKeyMasked: token.payload.maskedKey,
-        email: token.payload.email,
-        message:
-            'System clock appears rolled back. Restore accurate date/time.',
-      );
-    }
-
     DateTime? exp;
     if (token.payload.expiresAt != null &&
         token.payload.expiresAt!.trim().isNotEmpty) {
@@ -264,7 +321,7 @@ class LicenseVerifier {
           message: 'Invalid license expiry timestamp.',
         );
       }
-      if (now.isAfter(exp)) {
+      if (effectiveNow.isAfter(exp.add(gracePeriod))) {
         return LicenseStatus(
           kind: LicenseStateKind.expired,
           plan: token.payload.plan,
@@ -274,6 +331,42 @@ class LicenseVerifier {
           message: 'License expired — read-only & GST export remain available.',
         );
       }
+      if (effectiveNow.isAfter(exp)) {
+        return LicenseStatus(
+          kind: LicenseStateKind.activePaid,
+          plan: token.payload.plan,
+          licenseKeyMasked: token.payload.maskedKey,
+          email: token.payload.email,
+          expiresAt: exp,
+          inGracePeriod: true,
+          message: 'Renewal due — connect online soon (grace period active).',
+        );
+      }
+      if (effectiveNow.isAfter(exp)) {
+        return LicenseStatus(
+          kind: LicenseStateKind.activePaid,
+          plan: token.payload.plan,
+          licenseKeyMasked: token.payload.maskedKey,
+          email: token.payload.email,
+          expiresAt: exp,
+          inGracePeriod: true,
+          message: 'Renewal due — connect online soon (grace period active).',
+        );
+      }
+    }
+
+    // Gross backwards clock-jump detection (>24 hours); bypassed by a trusted online check.
+    if (!trustedServerTime &&
+        lastSeenUtc != null &&
+        now.isBefore(lastSeenUtc.toUtc().subtract(const Duration(hours: 24)))) {
+      return LicenseStatus(
+        kind: LicenseStateKind.tampered,
+        plan: token.payload.plan,
+        licenseKeyMasked: token.payload.maskedKey,
+        email: token.payload.email,
+        message:
+            'System clock appears rolled back. Viewing, export & backup stay open; fix date/time or check online.',
+      );
     }
 
     return LicenseStatus(
@@ -291,20 +384,18 @@ class LicenseVerifier {
     required DateTime trialStartUtc,
     DateTime? nowUtc,
     DateTime? lastSeenUtc,
+    Duration monotonicElapsed = Duration.zero,
+    bool trustedServerTime = false,
   }) {
     final now = (nowUtc ?? DateTime.now()).toUtc();
+    final effectiveNow = computeEffectiveNow(
+      wallNowUtc: now,
+      lastSeenUtc: lastSeenUtc,
+      monotonicElapsed: monotonicElapsed,
+    );
     final start = trialStartUtc.toUtc();
-    if (lastSeenUtc != null &&
-        now.isBefore(lastSeenUtc.toUtc().subtract(const Duration(hours: 24)))) {
-      return const LicenseStatus(
-        kind: LicenseStateKind.tampered,
-        plan: LicensePlan.trial,
-        message:
-            'System clock appears rolled back. Restore accurate date/time.',
-      );
-    }
     final expiresAt = start.add(const Duration(days: kTrialDays));
-    if (now.isAfter(expiresAt)) {
+    if (effectiveNow.isAfter(expiresAt)) {
       return LicenseStatus(
         kind: LicenseStateKind.expired,
         plan: LicensePlan.trial,
@@ -313,7 +404,17 @@ class LicenseVerifier {
             '7-day trial ended — data is safe in read-only mode. Activate a license to continue billing.',
       );
     }
-    final remainingHours = expiresAt.difference(now).inHours;
+    if (!trustedServerTime &&
+        lastSeenUtc != null &&
+        now.isBefore(lastSeenUtc.toUtc().subtract(const Duration(hours: 24)))) {
+      return const LicenseStatus(
+        kind: LicenseStateKind.tampered,
+        plan: LicensePlan.trial,
+        message:
+            'System clock appears rolled back. Viewing, export & backup stay open; fix date/time or check online.',
+      );
+    }
+    final remainingHours = expiresAt.difference(effectiveNow).inHours;
     final daysLeft = (remainingHours / 24).ceil().clamp(1, kTrialDays);
     return LicenseStatus(
       kind: LicenseStateKind.activeTrial,

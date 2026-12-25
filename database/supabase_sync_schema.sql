@@ -11,9 +11,33 @@
 create table if not exists public.shop_members (
   user_id uuid not null references auth.users(id) on delete cascade,
   shop_id text not null,
+  role text not null default 'owner' check (role in ('owner', 'admin', 'cashier')),
+  revoked_at timestamptz,
   created_at timestamptz not null default now(),
   primary key (user_id, shop_id)
 );
+
+alter table public.shop_members
+  add column if not exists role text not null default 'owner'
+  check (role in ('owner', 'admin', 'cashier'));
+alter table public.shop_members
+  add column if not exists revoked_at timestamptz;
+
+create table if not exists public.shop_owners (
+  shop_id text primary key,
+  owner_user_id uuid not null references auth.users(id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+alter table public.shop_owners enable row level security;
+revoke all on public.shop_owners from anon, authenticated;
+
+-- Backfill existing shops so the earliest member keeps ownership before claims run.
+insert into public.shop_owners (shop_id, owner_user_id, created_at)
+select distinct on (sm.shop_id) sm.shop_id, sm.user_id, sm.created_at
+from public.shop_members sm
+order by sm.shop_id, sm.created_at asc
+on conflict (shop_id) do nothing;
 
 alter table public.shop_members enable row level security;
 
@@ -29,8 +53,107 @@ as $$
     from public.shop_members sm
     where sm.user_id = auth.uid()
       and sm.shop_id = target_shop_id
+      and sm.revoked_at is null
   );
 $$;
+
+revoke execute on function public.is_shop_member(text) from public, anon;
+grant execute on function public.is_shop_member(text) to authenticated;
+
+create or replace function public.is_shop_admin(target_shop_id text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.shop_members sm
+    where sm.user_id = auth.uid()
+      and sm.shop_id = target_shop_id
+      and sm.role in ('owner', 'admin')
+      and sm.revoked_at is null
+  );
+$$;
+
+revoke execute on function public.is_shop_admin(text) from public, anon;
+grant execute on function public.is_shop_admin(text) to authenticated;
+
+create or replace function public.revoke_shop_member(
+  target_shop_id text,
+  target_user_id uuid
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_owner uuid;
+begin
+  if not public.is_shop_admin(target_shop_id) then
+    raise exception 'Admin permission required' using errcode = '42501';
+  end if;
+
+  select owner_user_id into v_owner
+  from public.shop_owners
+  where shop_id = target_shop_id;
+
+  if v_owner = target_user_id then
+    raise exception 'Cannot revoke the shop owner' using errcode = '42501';
+  end if;
+
+  update public.shop_members
+  set revoked_at = now()
+  where shop_id = target_shop_id
+    and user_id = target_user_id
+    and revoked_at is null;
+end;
+$$;
+
+revoke execute on function public.revoke_shop_member(text, uuid) from public, anon;
+grant execute on function public.revoke_shop_member(text, uuid) to authenticated;
+
+create or replace function public.claim_shop(target_shop_id text)
+returns text
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_owner uuid;
+begin
+  if v_uid is null then
+    raise exception 'Authentication required' using errcode = '42501';
+  end if;
+  if target_shop_id is null or btrim(target_shop_id) = '' then
+    raise exception 'shop_id is required' using errcode = '22023';
+  end if;
+
+  insert into public.shop_owners (shop_id, owner_user_id)
+  values (target_shop_id, v_uid)
+  on conflict (shop_id) do nothing;
+
+  select owner_user_id into v_owner
+  from public.shop_owners
+  where shop_id = target_shop_id;
+
+  if v_owner <> v_uid then
+    raise exception 'Shop is already claimed by another account' using errcode = '42501';
+  end if;
+
+  insert into public.shop_members (user_id, shop_id, role, revoked_at)
+  values (v_uid, target_shop_id, 'owner', null)
+  on conflict (user_id, shop_id) do nothing;
+
+  return target_shop_id;
+end;
+$$;
+
+revoke execute on function public.claim_shop(text) from public, anon;
+grant execute on function public.claim_shop(text) to authenticated;
 
 drop policy if exists "shop_members_select_own" on public.shop_members;
 create policy "shop_members_select_own"
@@ -38,14 +161,7 @@ create policy "shop_members_select_own"
   using (user_id = auth.uid());
 
 drop policy if exists "shop_members_claim_unclaimed" on public.shop_members;
-create policy "shop_members_claim_unclaimed"
-  on public.shop_members for insert
-  with check (
-    user_id = auth.uid()
-    and not exists (
-      select 1 from public.shop_members sm where sm.shop_id = shop_members.shop_id
-    )
-  );
+revoke insert, update, delete on public.shop_members from anon, authenticated;
 
 -- ---------------- Core Business Tables (parent -> child order) ----------------
 
@@ -429,24 +545,94 @@ create policy "shops_rw" on public.shops
   using (public.is_shop_member(id))
   with check (public.is_shop_member(id));
 
+-- Owner/admin-only management tables (cashiers cannot read reports/expenses/suppliers/settings).
 do $$
 declare
   t text;
 begin
   foreach t in array array[
-    'product_groups', 'suppliers', 'products', 'customers', 'templates',
-    'invoices', 'payments', 'purchases', 'stock_movements',
-    'credit_notes', 'debit_notes', 'settings', 'expenses',
-    'supplier_payments', 'document_sequences'
+    'suppliers', 'purchases', 'credit_notes', 'debit_notes',
+    'settings', 'expenses', 'supplier_payments', 'document_sequences'
   ] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('drop policy if exists "%s_rw" on public.%I', t, t);
     execute format(
-      'create policy "%s_rw" on public.%I for all using (public.is_shop_member(shop_id)) with check (public.is_shop_member(shop_id))',
+      'create policy "%s_rw" on public.%I for all using (public.is_shop_admin(shop_id)) with check (public.is_shop_admin(shop_id))',
       t, t
     );
   end loop;
 end $$;
+
+-- Shared read for active staff (catalog & customers); writes restricted to admin except new sales.
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['product_groups', 'products', 'templates'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('drop policy if exists "%s_rw" on public.%I', t, t);
+    execute format('drop policy if exists "%s_select" on public.%I', t, t);
+    execute format('drop policy if exists "%s_admin_write" on public.%I', t, t);
+    execute format(
+      'create policy "%s_select" on public.%I for select using (public.is_shop_member(shop_id))',
+      t, t
+    );
+    execute format(
+      'create policy "%s_admin_write" on public.%I for insert with check (public.is_shop_admin(shop_id))',
+      t, t
+    );
+    execute format(
+      'create policy "%s_admin_update" on public.%I for update using (public.is_shop_admin(shop_id)) with check (public.is_shop_admin(shop_id))',
+      t, t
+    );
+    execute format(
+      'create policy "%s_admin_delete" on public.%I for delete using (public.is_shop_admin(shop_id))',
+      t, t
+    );
+  end loop;
+end $$;
+
+alter table public.customers enable row level security;
+drop policy if exists "customers_rw" on public.customers;
+create policy "customers_rw" on public.customers
+  for all using (public.is_shop_member(shop_id)) with check (public.is_shop_member(shop_id));
+
+-- Active cashiers may read & insert invoices/payments, but only admins may update/cancel/delete.
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['invoices', 'payments'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('drop policy if exists "%s_rw" on public.%I', t, t);
+    execute format('drop policy if exists "%s_select" on public.%I', t, t);
+    execute format('drop policy if exists "%s_insert" on public.%I', t, t);
+    execute format('drop policy if exists "%s_admin_update" on public.%I', t, t);
+    execute format(
+      'create policy "%s_select" on public.%I for select using (public.is_shop_member(shop_id))',
+      t, t
+    );
+    execute format(
+      'create policy "%s_insert" on public.%I for insert with check (public.is_shop_member(shop_id))',
+      t, t
+    );
+    execute format(
+      'create policy "%s_admin_update" on public.%I for update using (public.is_shop_admin(shop_id)) with check (public.is_shop_admin(shop_id))',
+      t, t
+    );
+  end loop;
+end $$;
+
+-- Append-only ledger: block UPDATE and DELETE on stock_movements at both privilege and RLS layers.
+alter table public.stock_movements enable row level security;
+drop policy if exists "stock_movements_rw" on public.stock_movements;
+drop policy if exists "stock_movements_select" on public.stock_movements;
+drop policy if exists "stock_movements_insert" on public.stock_movements;
+create policy "stock_movements_select" on public.stock_movements
+  for select using (public.is_shop_member(shop_id));
+create policy "stock_movements_insert" on public.stock_movements
+  for insert with check (public.is_shop_member(shop_id));
+revoke update, delete on public.stock_movements from authenticated, anon;
 
 alter table public.invoice_items enable row level security;
 drop policy if exists "invoice_items_rw" on public.invoice_items;
@@ -473,3 +659,182 @@ create policy "purchase_items_rw" on public.purchase_items
     select 1 from public.purchases p
     where p.id = purchase_items.purchase_id and public.is_shop_member(p.shop_id)
   ));
+
+-- Atomic single-sale push RPC: saves invoice + items + payments + stock_movements
+-- in one Postgres transaction. Any constraint failure (e.g. duplicate invoice_number -> 409)
+-- rolls back the entire bundle cleanly.
+create or replace function public.push_invoice_bundle(
+  p_invoice jsonb,
+  p_items jsonb default '[]'::jsonb,
+  p_payments jsonb default '[]'::jsonb,
+  p_movements jsonb default '[]'::jsonb
+)
+returns void
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_shop_id text := p_invoice->>'shop_id';
+begin
+  if not public.is_shop_member(v_shop_id) then
+    raise exception 'Not a member of shop %', v_shop_id using errcode = '42501';
+  end if;
+
+  insert into public.invoices (
+    id, shop_id, invoice_number, invoice_seq, financial_year, doc_type, supply_type,
+    place_of_supply, invoice_date, customer_id, customer_name_snapshot,
+    customer_phone_snapshot, customer_gstin_snapshot, subtotal_paise,
+    item_discount_paise, bill_discount_type, bill_discount_value, bill_discount_paise,
+    taxable_total_paise, cgst_paise, sgst_paise, igst_paise, round_off_paise,
+    grand_total_paise, paid_paise, due_paise, payment_status, status,
+    cancel_reason, terms_snapshot, notes, template_id, template_version,
+    template_snapshot_json, created_by, created_at, updated_at, deleted_at, device_id
+  )
+  select
+    id, shop_id, invoice_number, invoice_seq, financial_year, doc_type, supply_type,
+    place_of_supply, invoice_date, customer_id, customer_name_snapshot,
+    customer_phone_snapshot, customer_gstin_snapshot, subtotal_paise,
+    item_discount_paise, bill_discount_type, bill_discount_value, bill_discount_paise,
+    taxable_total_paise, cgst_paise, sgst_paise, igst_paise, round_off_paise,
+    grand_total_paise, paid_paise, due_paise, payment_status, status,
+    cancel_reason, terms_snapshot, notes, template_id, template_version,
+    template_snapshot_json, created_by, created_at, updated_at, deleted_at, device_id
+  from jsonb_populate_record(null::public.invoices, p_invoice)
+  on conflict (id) do nothing;
+
+  insert into public.invoice_items (
+    id, invoice_id, product_id, variant_id, item_name_snapshot, hsn_snapshot,
+    unit_snapshot, qty_milli, rate_paise, discount_type, discount_value,
+    discount_paise, gst_rate_bps, tax_inclusive, taxable_paise, cgst_paise,
+    sgst_paise, igst_paise, line_total_paise, created_at, updated_at, deleted_at, device_id
+  )
+  select
+    id, invoice_id, product_id, variant_id, item_name_snapshot, hsn_snapshot,
+    unit_snapshot, qty_milli, rate_paise, discount_type, discount_value,
+    discount_paise, gst_rate_bps, tax_inclusive, taxable_paise, cgst_paise,
+    sgst_paise, igst_paise, line_total_paise, created_at, updated_at, deleted_at, device_id
+  from jsonb_populate_recordset(null::public.invoice_items, coalesce(p_items, '[]'::jsonb))
+  on conflict (id) do nothing;
+
+  insert into public.payments (
+    id, shop_id, invoice_id, customer_id, amount_paise, payment_method,
+    payment_date, reference_no, notes, created_by, created_at, updated_at, deleted_at, device_id
+  )
+  select
+    id, shop_id, invoice_id, customer_id, amount_paise, payment_method,
+    payment_date, reference_no, notes, created_by, created_at, updated_at, deleted_at, device_id
+  from jsonb_populate_recordset(null::public.payments, coalesce(p_payments, '[]'::jsonb))
+  on conflict (id) do nothing;
+
+  insert into public.stock_movements (
+    id, shop_id, product_id, variant_id, movement_type, qty_delta_milli,
+    unit_cost_paise, ref_type, ref_id, note, created_by, created_at,
+    updated_at, deleted_at, device_id
+  )
+  select
+    id, shop_id, product_id, variant_id, movement_type, qty_delta_milli,
+    unit_cost_paise, ref_type, ref_id, note, created_by, created_at,
+    updated_at, deleted_at, device_id
+  from jsonb_populate_recordset(null::public.stock_movements, coalesce(p_movements, '[]'::jsonb))
+  on conflict (id) do nothing;
+end;
+$$;
+
+revoke execute on function public.push_invoice_bundle(jsonb, jsonb, jsonb, jsonb) from public, anon;
+grant execute on function public.push_invoice_bundle(jsonb, jsonb, jsonb, jsonb) to authenticated;
+
+-- Per-shop monotonic sync cursor: serializes writes per shop in commit order
+-- so offline bills uploaded later never get skipped by another device's pull cursor.
+create table if not exists public.shop_sync_counters (
+  shop_id text primary key references public.shops(id) on delete cascade,
+  last_seq bigint not null default 0
+);
+
+alter table public.shop_sync_counters enable row level security;
+revoke all on public.shop_sync_counters from anon, authenticated;
+
+do $$
+declare
+  t text;
+begin
+  foreach t in array array[
+    'shops', 'product_groups', 'suppliers', 'products', 'customers', 'templates',
+    'invoices', 'invoice_items', 'payments', 'purchases', 'purchase_items',
+    'stock_movements', 'credit_notes', 'debit_notes', 'supplier_payments',
+    'expenses', 'settings'
+  ] loop
+    execute format('alter table public.%I add column if not exists server_seq bigint not null default 0', t);
+    execute format('create index if not exists idx_%s_server_seq on public.%I(server_seq)', t, t);
+  end loop;
+end $$;
+
+create or replace function public.stamp_server_seq()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_shop_id text;
+  v_next_seq bigint;
+begin
+  if tg_table_name = 'shops' then
+    v_shop_id := new.id;
+  elsif tg_table_name = 'invoice_items' then
+    select i.shop_id into v_shop_id from public.invoices i where i.id = new.invoice_id;
+  elsif tg_table_name = 'purchase_items' then
+    select p.shop_id into v_shop_id from public.purchases p where p.id = new.purchase_id;
+  else
+    v_shop_id := new.shop_id;
+  end if;
+
+  if v_shop_id is null or v_shop_id = '' then
+    return new;
+  end if;
+
+  insert into public.shop_sync_counters (shop_id, last_seq)
+  values (v_shop_id, 1)
+  on conflict (shop_id) do update
+    set last_seq = public.shop_sync_counters.last_seq + 1
+  returning last_seq into v_next_seq;
+
+  new.server_seq := v_next_seq;
+  return new;
+end;
+$$;
+
+revoke execute on function public.stamp_server_seq() from public, anon, authenticated;
+
+do $$
+declare
+  t text;
+begin
+  foreach t in array array[
+    'shops', 'product_groups', 'suppliers', 'products', 'customers', 'templates',
+    'invoices', 'invoice_items', 'payments', 'purchases', 'purchase_items',
+    'stock_movements', 'credit_notes', 'debit_notes', 'supplier_payments',
+    'expenses', 'settings'
+  ] loop
+    execute format('drop trigger if exists trg_%s_server_seq on public.%I', t, t);
+    execute format(
+      'create trigger trg_%s_server_seq before insert or update on public.%I for each row execute function public.stamp_server_seq()',
+      t, t
+    );
+  end loop;
+end $$;
+
+-- Repair / backfill existing server rows where server_seq = 0.
+do $$
+declare
+  t text;
+begin
+  foreach t in array array[
+    'shops', 'product_groups', 'suppliers', 'products', 'customers', 'templates',
+    'invoices', 'invoice_items', 'payments', 'purchases', 'purchase_items',
+    'stock_movements', 'credit_notes', 'debit_notes', 'supplier_payments',
+    'expenses', 'settings'
+  ] loop
+    execute format('update public.%I set server_seq = 0 where server_seq = 0', t);
+  end loop;
+end $$;

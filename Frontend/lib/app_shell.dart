@@ -206,6 +206,11 @@ class AppShell extends ConsumerWidget {
                 Expanded(
                   child: Column(
                     children: [
+                      if (env.seriesPendingRegistration)
+                        _SeriesPendingBanner(
+                          onRegister: () =>
+                              ref.read(navIndexProvider.notifier).select(7),
+                        ),
                       if (license != null &&
                           license.kind != LicenseStateKind.activePaid)
                         _LicenseBanner(env: env, status: license),
@@ -238,6 +243,11 @@ class AppShell extends ConsumerWidget {
           ),
           body: Column(
             children: [
+              if (env.seriesPendingRegistration)
+                _SeriesPendingBanner(
+                  onRegister: () =>
+                      ref.read(navIndexProvider.notifier).select(7),
+                ),
               if (license != null &&
                   license.kind != LicenseStateKind.activePaid)
                 _LicenseBanner(env: env, status: license),
@@ -334,6 +344,39 @@ class _NavItem {
   const _NavItem({required this.icon, required this.label});
   final IconData icon;
   final String label;
+}
+
+class _SeriesPendingBanner extends StatelessWidget {
+  const _SeriesPendingBanner({required this.onRegister});
+  final VoidCallback onRegister;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: double.infinity,
+    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+    color: ShopBillColors.warningBg,
+    child: Row(
+      children: [
+        const Icon(
+          Icons.confirmation_number_outlined,
+          size: 16,
+          color: ShopBillColors.warningInk,
+        ),
+        const SizedBox(width: 8),
+        const Expanded(
+          child: Text(
+            'Second device: register an unused series code online once before billing.',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: ShopBillColors.warningInk,
+            ),
+          ),
+        ),
+        TextButton(onPressed: onRegister, child: const Text('Register Series')),
+      ],
+    ),
+  );
 }
 
 class _LicenseBanner extends StatelessWidget {

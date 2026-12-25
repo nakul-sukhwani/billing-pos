@@ -1,6 +1,7 @@
 /// App-wide Riverpod 3.5 state and bootstrap (zero legacy StateProvider).
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,6 +19,8 @@ class AppEnv {
     required this.mediaDir,
     required this.backupsDir,
     required this.deviceId,
+    required this.seriesCode,
+    required this.seriesPendingRegistration,
   });
 
   final ShopBillStore store;
@@ -25,6 +28,8 @@ class AppEnv {
   final String mediaDir;
   final String backupsDir;
   final String deviceId;
+  final String seriesCode;
+  final bool seriesPendingRegistration;
 }
 
 final appEnvProvider = FutureProvider<AppEnv>((ref) async {
@@ -39,25 +44,35 @@ final appEnvProvider = FutureProvider<AppEnv>((ref) async {
   await Directory(backupsDir).create(recursive: true);
 
   final dbPath = p.join(dataDir, 'shopbill.sqlite');
+  await BackupService.recoverInterruptedRestore(dbPath);
   final dbFile = File(dbPath);
   final keyStore = SecureKeyStore();
   final keyHex = await keyStore.getOrCreateDbKeyHex(
     dbAlreadyExists: await dbFile.exists(),
   );
   final deviceId = await keyStore.getOrCreateDeviceId();
+  final seriesCode = await keyStore.getOrCreateSeriesCode();
+  final seriesPending = await keyStore.isSeriesPendingRegistration();
 
   final db = AppDatabase.openEncrypted(file: dbFile, encryptionKeyHex: keyHex);
   ref.onDispose(() {
     db.close();
   });
 
-  final store = ShopBillStore(db: db, deviceId: deviceId);
+  final store = ShopBillStore(
+    db: db,
+    deviceId: deviceId,
+    seriesCode: seriesCode,
+    seriesPendingRegistration: seriesPending,
+  );
   return AppEnv(
     store: store,
     dbPath: dbPath,
     mediaDir: mediaDir,
     backupsDir: backupsDir,
     deviceId: deviceId,
+    seriesCode: seriesCode,
+    seriesPendingRegistration: seriesPending,
   );
 });
 
@@ -118,33 +133,81 @@ final templatesProvider = FutureProvider<List<InvoiceTemplate>>((ref) async {
   return env.store.listTemplates();
 });
 
+final Stopwatch _licenseStopwatch = Stopwatch()..start();
+Duration _lastLicenseTickElapsed = Duration.zero;
+
 final licenseStatusProvider = FutureProvider<LicenseStatus>((ref) async {
+  // Re-evaluate every 2 minutes so a frozen PC clock still advances trial/license time.
+  final timer = Timer.periodic(
+    const Duration(minutes: 2),
+    (_) => ref.invalidateSelf(),
+  );
+  ref.onDispose(timer.cancel);
+
   final env = await ref.watch(appEnvProvider.future);
   final keyStore = SecureKeyStore();
   final now = DateTime.now().toUtc();
-  final lastSeen = await keyStore.readLastSeenUtc();
+  final elapsedNow = _licenseStopwatch.elapsed;
+  final delta = elapsedNow - _lastLicenseTickElapsed;
+  _lastLicenseTickElapsed = elapsedNow;
+
+  final keyringLastSeen = await keyStore.readLastSeenUtc();
+  final dbLastSeenRaw = await env.store.getSetting('license_last_seen_utc');
+  final dbLastSeen = dbLastSeenRaw == null
+      ? null
+      : DateTime.tryParse(dbLastSeenRaw)?.toUtc();
+  final lastSeen =
+      (keyringLastSeen != null &&
+          (dbLastSeen == null || keyringLastSeen.isAfter(dbLastSeen)))
+      ? keyringLastSeen
+      : dbLastSeen;
+
+  final effectiveNow = LicenseVerifier.computeEffectiveNow(
+    wallNowUtc: now,
+    lastSeenUtc: lastSeen,
+    monotonicElapsed: delta,
+  );
 
   final token = await keyStore.readLicenseToken();
+  final expectedDeviceId = await keyStore.getOrCreateDeviceId();
   final LicenseStatus status;
   if (token != null) {
     status = await LicenseVerifier.verifyOfflineToken(
       token: token,
-      expectedDeviceId: env.deviceId,
+      expectedDeviceId: expectedDeviceId,
       nowUtc: now,
       lastSeenUtc: lastSeen,
+      monotonicElapsed: delta,
+      gracePeriod: const Duration(days: kRenewalGraceDays),
     );
   } else {
-    final trialStart = await keyStore.getOrCreateTrialStartUtc();
+    final keyringStart = await keyStore.getOrCreateTrialStartUtc();
+    final dbStartRaw = await env.store.getSetting('license_trial_start_utc');
+    final dbStart = dbStartRaw == null
+        ? null
+        : DateTime.tryParse(dbStartRaw)?.toUtc();
+    final trialStart = (dbStart != null && dbStart.isBefore(keyringStart))
+        ? dbStart
+        : keyringStart;
+    await env.store.setSetting(
+      'license_trial_start_utc',
+      trialStart.toIso8601String(),
+    );
     status = LicenseVerifier.evaluateTrial(
       trialStartUtc: trialStart,
       nowUtc: now,
       lastSeenUtc: lastSeen,
+      monotonicElapsed: delta,
     );
   }
 
-  // Only advance last_seen monotonically so clock rollback stays detectable.
-  if (lastSeen == null || now.isAfter(lastSeen)) {
-    await keyStore.writeLastSeenUtc(now);
+  // Only advance last_seen monotonically in BOTH keyring and encrypted DB.
+  if (lastSeen == null || effectiveNow.isAfter(lastSeen)) {
+    await keyStore.writeLastSeenUtc(effectiveNow);
+    await env.store.setSetting(
+      'license_last_seen_utc',
+      effectiveNow.toIso8601String(),
+    );
   }
   return status;
 });

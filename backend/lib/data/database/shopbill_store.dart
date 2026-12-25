@@ -35,10 +35,27 @@ class ShopBillStore
         SequenceRepository,
         BillingRepository,
         ReportRepository {
-  ShopBillStore({required this.db, required this.deviceId});
+  ShopBillStore({
+    required this.db,
+    required this.deviceId,
+    this.seriesCode = 'A',
+    this.seriesPendingRegistration = false,
+  });
 
   final AppDatabase db;
   final String deviceId;
+  final String seriesCode;
+  final bool seriesPendingRegistration;
+
+  void _requireSeriesRegistered() {
+    if (seriesPendingRegistration) {
+      throw StateError(
+        'Second device must register online once to receive a unique series '
+        'code before creating bills, notes, or receipts.',
+      );
+    }
+  }
+
   static const _uuid = Uuid();
   static const int _maxFailedAttempts = 5;
   static const Duration _lockDuration = Duration(minutes: 15);
@@ -395,6 +412,29 @@ class ShopBillStore
     );
   }
 
+  @override
+  Future<void> deactivateUser({
+    required AppUser actor,
+    required String userId,
+  }) async {
+    _requireAdmin(actor);
+    if (userId == actor.id) {
+      throw ArgumentError('Cannot remove your own admin account.');
+    }
+    await db.customStatement(
+      'UPDATE users SET is_active = 0, updated_at = ? WHERE id = ? AND shop_id = ?',
+      [_nowIso(), userId, actor.shopId],
+    );
+    await _audit(
+      shopId: actor.shopId,
+      actor: actor,
+      action: 'deactivate_user',
+      entityType: 'user',
+      entityId: userId,
+      summary: 'Removed staff access (kept on historical bills)',
+    );
+  }
+
   // ---------------- ShopRepository ----------------
 
   @override
@@ -434,6 +474,11 @@ class ShopBillStore
     _requireAdmin(actor);
     final now = _nowIso();
     final prefix = normalizePrefix(shop.invoicePrefix);
+    formatInvoiceNumber(
+      prefix: '$prefix${sanitizePrefix(seriesCode, fallback: '')}',
+      fyCode: financialYearCode(DateTime.now()),
+      sequence: 1,
+    );
     final stateName = indianStateCodes[shop.stateCode] ?? shop.stateName;
     await db.customStatement(
       'UPDATE shops SET name = ?, owner_name = ?, phone = ?, email = ?, address = ?, '
@@ -810,9 +855,10 @@ WHERE p.deleted_at IS NULL
           await db.customStatement(
             'INSERT INTO stock_movements (id, shop_id, product_id, movement_type, '
             'qty_delta_milli, unit_cost_paise, ref_type, ref_id, note, created_by, '
-            'created_at, updated_at, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'created_at, updated_at, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+            'ON CONFLICT(id) DO NOTHING',
             [
-              _uuid.v4(),
+              'opening-$id',
               actor.shopId,
               id,
               'opening',
@@ -905,6 +951,7 @@ WHERE p.deleted_at IS NULL
         : supplierId.trim();
 
     await db.transaction(() async {
+      _requireSeriesRegistered();
       final allocated = await _allocateSequence(
         shopId: actor.shopId,
         docKey: 'purchase',
@@ -1844,12 +1891,12 @@ WHERE c.deleted_at IS NULL
     required String reason,
   }) async {
     _requireAdmin(actor);
+    _requireSeriesRegistered();
     final inv = await getInvoiceById(invoiceId);
     if (inv == null) throw StateError('Invoice not found.');
     if (inv.status == InvoiceStatus.cancelled) return;
     final now = _nowIso();
     final today = _todayIso();
-    final fy = financialYearCode(DateTime.now());
 
     await db.transaction(() async {
       await db.customStatement(
@@ -1880,14 +1927,15 @@ WHERE c.deleted_at IS NULL
           ],
         );
       }
-      final seqRow = await db
-          .customSelect('SELECT COUNT(*) AS cnt FROM credit_notes')
-          .getSingle();
-      final cnNo = formatNoteNumber(
-        prefix: 'CN',
-        fyCode: fy,
-        sequence: seqRow.read<int>('cnt') + 1,
+      _requireSeriesRegistered();
+      final allocatedCn = await _allocateSequence(
+        shopId: inv.shopId,
+        docKey: 'credit_note',
+        date: DateTime.now(),
+        fallbackPrefix: 'CN',
+        enforceRule46Limit: true,
       );
+      final cnNo = allocatedCn.number;
       await db.customStatement(
         'INSERT INTO credit_notes (id, shop_id, note_number, note_date, invoice_id, '
         'customer_id, reason, taxable_paise, cgst_paise, sgst_paise, igst_paise, '
@@ -1933,6 +1981,7 @@ WHERE c.deleted_at IS NULL
     required String refundMethod,
     bool restoreStock = true,
   }) async {
+    _requireSeriesRegistered();
     final inv = await getInvoiceById(invoiceId);
     if (inv == null) throw StateError('Invoice not found.');
     if (totalPaise <= 0 || totalPaise > inv.grandTotalPaise) {
@@ -1942,19 +1991,18 @@ WHERE c.deleted_at IS NULL
     }
     final now = _nowIso();
     final today = _todayIso();
-    final fy = financialYearCode(DateTime.now());
     final id = _uuid.v4();
     late String noteNo;
 
     await db.transaction(() async {
-      final cnt = await db
-          .customSelect('SELECT COUNT(*) AS cnt FROM credit_notes')
-          .getSingle();
-      noteNo = formatNoteNumber(
-        prefix: 'CN',
-        fyCode: fy,
-        sequence: cnt.read<int>('cnt') + 1,
+      final allocatedCn = await _allocateSequence(
+        shopId: inv.shopId,
+        docKey: 'credit_note',
+        date: DateTime.now(),
+        fallbackPrefix: 'CN',
+        enforceRule46Limit: true,
       );
+      noteNo = allocatedCn.number;
       await db.customStatement(
         'INSERT INTO credit_notes (id, shop_id, note_number, note_date, invoice_id, '
         'customer_id, reason, taxable_paise, total_paise, refund_method, created_by, '
@@ -2038,19 +2086,19 @@ WHERE c.deleted_at IS NULL
     required int gstPaise,
   }) async {
     _requireAdmin(actor);
+    _requireSeriesRegistered();
     final now = _nowIso();
     final today = _todayIso();
-    final fy = financialYearCode(DateTime.now());
     final id = _uuid.v4();
     final total = taxablePaise + gstPaise;
-    final cnt = await db
-        .customSelect('SELECT COUNT(*) AS cnt FROM debit_notes')
-        .getSingle();
-    final noteNo = formatNoteNumber(
-      prefix: 'DN',
-      fyCode: fy,
-      sequence: cnt.read<int>('cnt') + 1,
+    final allocatedDn = await _allocateSequence(
+      shopId: actor.shopId,
+      docKey: 'debit_note',
+      date: DateTime.now(),
+      fallbackPrefix: 'DN',
+      enforceRule46Limit: true,
     );
+    final noteNo = allocatedDn.number;
     await db.customStatement(
       'INSERT INTO debit_notes (id, shop_id, note_number, note_date, party_name, '
       'reason, taxable_paise, gst_paise, total_paise, created_by, created_at, updated_at, device_id) '
@@ -2710,9 +2758,11 @@ WHERE c.deleted_at IS NULL
       if (seq < minNext) seq = minNext;
     }
 
-    final prefix = row.read<String>('prefix').isEmpty
+    _requireSeriesRegistered();
+    final basePrefix = row.read<String>('prefix').isEmpty
         ? fallbackPrefix
         : row.read<String>('prefix');
+    final prefix = '$basePrefix${sanitizePrefix(seriesCode, fallback: '')}';
     final number = formatDocumentSequence(
       pattern: pattern,
       prefix: prefix,
@@ -2772,16 +2822,17 @@ WHERE c.deleted_at IS NULL
       'credit_note',
       'debit_note',
     }.contains(sequence.docKey);
-    // Validate formatted preview before saving so statutory Rule 46 limits never break billing.
+    final cleanPrefix = normalizePrefix(sequence.prefix, fallback: 'DOC');
+    // Validate formatted preview WITH this device's seriesCode before saving
+    // so longer custom prefixes are rejected instead of breaking Rule 46 at billing time.
     formatDocumentSequence(
       pattern: sequence.formatPattern,
-      prefix: sequence.prefix,
+      prefix: '$cleanPrefix${sanitizePrefix(seriesCode, fallback: '')}',
       sequence: sequence.nextSeq,
       date: DateTime.now(),
       minDigits: sequence.minDigits,
       enforceRule46Limit: isStatutory,
     );
-    final cleanPrefix = normalizePrefix(sequence.prefix, fallback: 'DOC');
     await db.customStatement(
       'UPDATE document_sequences SET prefix = ?, next_seq = ?, format_pattern = ?, '
       'min_digits = ?, reset_monthly = ?, updated_at = ? WHERE id = ?',

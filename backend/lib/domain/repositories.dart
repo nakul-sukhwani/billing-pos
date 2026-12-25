@@ -22,6 +22,7 @@ abstract interface class AuthRepository {
     required UserRole role,
     required String password,
   });
+  Future<void> deactivateUser({required AppUser actor, required String userId});
 }
 
 abstract interface class ShopRepository {

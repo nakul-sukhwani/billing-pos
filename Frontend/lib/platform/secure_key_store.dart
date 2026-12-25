@@ -2,6 +2,7 @@
 library;
 
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shopbill_backend/shopbill_backend.dart';
@@ -14,6 +15,8 @@ class SecureKeyStore {
   final FlutterSecureStorage _storage;
   static const _dbKeySlot = 'shopbill_sqlite3mc_key_hex';
   static const _deviceIdSlot = 'shopbill_device_id';
+  static const _seriesCodeSlot = 'shopbill_series_code';
+  static const _seriesPendingSlot = 'shopbill_series_pending_registration';
   static const _supabaseSessionSlot = 'shopbill_supabase_session';
   static const _licenseTokenSlot = 'shopbill_license_token';
   static const _trialStartSlot = 'shopbill_trial_start_utc';
@@ -87,11 +90,68 @@ class SecureKeyStore {
     return generated;
   }
 
+  /// Recomputes a machine-bound device ID on Linux (`/etc/machine-id`) and
+  /// Windows (`MachineGuid`) instead of trusting a copied keyring entry.
+  /// Falls back to a full 122-bit UUID v4 on platforms without direct access (e.g. Android).
   Future<String> getOrCreateDeviceId() async {
+    final machineRaw = await _readOsMachineId();
+    if (machineRaw != null && machineRaw.isNotEmpty) {
+      return LicenseVerifier.deriveDeviceId(machineRaw);
+    }
     final existing = await _storage.read(key: _deviceIdSlot);
     if (existing != null && existing.isNotEmpty) return existing;
-    final generated = 'DEV-${_uuid.v4().substring(0, 8).toUpperCase()}';
+    final generated = 'DEV-${_uuid.v4().toUpperCase()}';
     await _storage.write(key: _deviceIdSlot, value: generated);
     return generated;
   }
+
+  Future<String?> _readOsMachineId() async {
+    try {
+      if (Platform.isLinux) {
+        for (final path in const [
+          '/etc/machine-id',
+          '/var/lib/dbus/machine-id',
+        ]) {
+          final f = File(path);
+          if (await f.exists()) {
+            final v = (await f.readAsString()).trim();
+            if (v.isNotEmpty) return 'linux:$v';
+          }
+        }
+      } else if (Platform.isWindows) {
+        final res = await Process.run('reg', const [
+          'query',
+          r'HKLM\SOFTWARE\Microsoft\Cryptography',
+          '/v',
+          'MachineGuid',
+        ]);
+        if (res.exitCode == 0) {
+          final match = RegExp(r'MachineGuid\s+REG_SZ\s+([A-Fa-f0-9-]+)')
+              .firstMatch('${res.stdout}');
+          if (match != null) return 'windows:${match.group(1)}';
+        }
+      }
+    } catch (_) {
+      // Fall back to full UUID below when OS ID is unreadable.
+    }
+    return null;
+  }
+
+  Future<String> getOrCreateSeriesCode() async {
+    final existing = await _storage.read(key: _seriesCodeSlot);
+    if (existing != null && existing.isNotEmpty) return existing;
+    await _storage.write(key: _seriesCodeSlot, value: 'A');
+    return 'A';
+  }
+
+  Future<void> setSeriesCode(String code) =>
+      _storage.write(key: _seriesCodeSlot, value: code.trim().toUpperCase());
+
+  Future<bool> isSeriesPendingRegistration() async =>
+      (await _storage.read(key: _seriesPendingSlot)) == 'true';
+
+  Future<void> setSeriesPendingRegistration(bool pending) => _storage.write(
+    key: _seriesPendingSlot,
+    value: pending ? 'true' : 'false',
+  );
 }

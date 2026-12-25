@@ -1,4 +1,4 @@
-/// Password hashing (PBKDF2-HMAC-SHA256) and backup encryption (AES-256-GCM).
+/// Password hashing (PBKDF2-HMAC-SHA256) and backup encryption (AES-256-GCM, SB02).
 library;
 
 import 'dart:convert';
@@ -14,7 +14,8 @@ class SecurityCrypto {
   static const int _saltBytes = 16;
   static const int _nonceBytes = 12;
   static const int _macBytes = 16;
-  static final List<int> _magicHeader = utf8.encode('SB01');
+  static final List<int> _magicHeader = utf8.encode('SB02');
+  static final List<int> _legacyMagicHeader = utf8.encode('SB01');
 
   static final Random _csprng = Random.secure();
   static final Pbkdf2 _pbkdf2 = Pbkdf2(
@@ -73,15 +74,27 @@ class SecurityCrypto {
     return _constantTimeEquals(actual, expected);
   }
 
+  /// Enforces strong backup password rules (10+ chars, upper, lower, digit, symbol).
+  static void assertStrongBackupPassword(String password) {
+    if (password.length < 10 ||
+        !RegExp(r'[A-Z]').hasMatch(password) ||
+        !RegExp(r'[a-z]').hasMatch(password) ||
+        !RegExp(r'[0-9]').hasMatch(password) ||
+        !RegExp(r'[^A-Za-z0-9]').hasMatch(password)) {
+      throw ArgumentError(
+        'Backup password must be at least 10 characters and include '
+        'uppercase, lowercase, a digit, and a symbol.',
+      );
+    }
+  }
+
   /// Encrypts bytes with owner's password using PBKDF2 + AES-256-GCM.
-  /// Format: `SB01` (4) | `salt` (16) | `nonce` (12) | `cipherText` (n) | `mac` (16).
+  /// Format: `SB02` (4) | `salt` (16) | `nonce` (12) | `cipherText` (n) | `mac` (16).
   static Future<Uint8List> encryptBackupBytes({
     required List<int> plainBytes,
     required String password,
   }) async {
-    if (password.length < 8) {
-      throw ArgumentError('Backup password must be at least 8 characters.');
-    }
+    assertStrongBackupPassword(password);
     final salt = _randomBytes(_saltBytes);
     final nonce = _randomBytes(_nonceBytes);
     final secretKey = await _pbkdf2.deriveKeyFromPassword(
@@ -100,7 +113,7 @@ class SecurityCrypto {
     return out.toBytes();
   }
 
-  /// Decrypts an `SB01` AES-256-GCM backup payload.
+  /// Decrypts an `SB02` AES-256-GCM backup payload.
   static Future<Uint8List> decryptBackupBytes({
     required List<int> encryptedBytes,
     required String password,
@@ -108,6 +121,17 @@ class SecurityCrypto {
     const minLen = 4 + _saltBytes + _nonceBytes + _macBytes;
     if (encryptedBytes.length < minLen) {
       throw const FormatException('Backup file is corrupted or too short.');
+    }
+    final isLegacySb01 =
+        encryptedBytes[0] == _legacyMagicHeader[0] &&
+        encryptedBytes[1] == _legacyMagicHeader[1] &&
+        encryptedBytes[2] == _legacyMagicHeader[2] &&
+        encryptedBytes[3] == _legacyMagicHeader[3];
+    if (isLegacySb01) {
+      throw const FormatException(
+        'Legacy SB01 backups do not contain the database key. '
+        'Create a new backup from the original machine while its keyring works.',
+      );
     }
     for (var i = 0; i < 4; i++) {
       if (encryptedBytes[i] != _magicHeader[i]) {
