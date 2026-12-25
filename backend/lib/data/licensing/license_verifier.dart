@@ -208,18 +208,6 @@ class LicenseVerifier {
     return '${prefix.trim().toUpperCase()}-${groups.join('-')}';
   }
 
-  /// Generates a 128-bit CSPRNG license key (32 hex chars in 4-char groups).
-  static String generateRandomKey({String prefix = 'SB'}) {
-    final hex = List<int>.generate(16, (_) => _csprng.nextInt(256))
-        .map((b) => b.toRadixString(16).padLeft(2, '0'))
-        .join()
-        .toUpperCase();
-    final groups = <String>[
-      for (var i = 0; i < hex.length; i += 4) hex.substring(i, i + 4),
-    ];
-    return '${prefix.trim().toUpperCase()}-${groups.join('-')}';
-  }
-
   /// Derives a stable, app-specific device ID by hashing the OS machine identifier
   /// (`MachineGuid` / `/etc/machine-id`) with a domain salt. Never trusts a keyring copy.
   static Future<String> deriveDeviceId(String rawMachineId) async {

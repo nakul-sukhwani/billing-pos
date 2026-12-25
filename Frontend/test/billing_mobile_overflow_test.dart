@@ -31,6 +31,8 @@ void main() {
         mediaDir: '.',
         backupsDir: '.',
         deviceId: 'test-phone',
+        seriesCode: 'A',
+        seriesPendingRegistration: false,
       );
 
       await tester.pumpWidget(

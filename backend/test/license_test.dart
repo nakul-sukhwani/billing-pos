@@ -216,15 +216,6 @@ void main() {
       expect(k1, isNot(k2));
       expect(k1.substring('SB-ACT-'.length).replaceAll('-', '').length, 32);
 
-      // CSPRNG key generator produces 128 bits (32 hex chars) of randomness.
-      final k1 = LicenseVerifier.generateRandomKey(prefix: 'SB-ACT');
-      final k2 = LicenseVerifier.generateRandomKey(prefix: 'SB-ACT');
-      expect(k1, isNot(k2));
-      expect(
-        k1.substring('SB-ACT-'.length).replaceAll('-', '').length,
-        32,
-      );
-
       final now = DateTime.utc(2026, 12, 1);
       final payload = LicensePayload(
         version: 1,
