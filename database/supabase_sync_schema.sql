@@ -594,8 +594,18 @@ end $$;
 
 alter table public.customers enable row level security;
 drop policy if exists "customers_rw" on public.customers;
-create policy "customers_rw" on public.customers
-  for all using (public.is_shop_member(shop_id)) with check (public.is_shop_member(shop_id));
+drop policy if exists "customers_select" on public.customers;
+drop policy if exists "customers_insert" on public.customers;
+drop policy if exists "customers_admin_update" on public.customers;
+drop policy if exists "customers_admin_delete" on public.customers;
+create policy "customers_select" on public.customers
+  for select using (public.is_shop_member(shop_id));
+create policy "customers_insert" on public.customers
+  for insert with check (public.is_shop_member(shop_id));
+create policy "customers_admin_update" on public.customers
+  for update using (public.is_shop_admin(shop_id)) with check (public.is_shop_admin(shop_id));
+create policy "customers_admin_delete" on public.customers
+  for delete using (public.is_shop_admin(shop_id));
 
 -- Active cashiers may read & insert invoices/payments, but only admins may update/cancel/delete.
 do $$
@@ -636,28 +646,64 @@ revoke update, delete on public.stock_movements from authenticated, anon;
 
 alter table public.invoice_items enable row level security;
 drop policy if exists "invoice_items_rw" on public.invoice_items;
-create policy "invoice_items_rw" on public.invoice_items
-  for all
-  using (exists (
+drop policy if exists "invoice_items_select" on public.invoice_items;
+drop policy if exists "invoice_items_insert" on public.invoice_items;
+drop policy if exists "invoice_items_admin_update" on public.invoice_items;
+drop policy if exists "invoice_items_admin_delete" on public.invoice_items;
+create policy "invoice_items_select" on public.invoice_items
+  for select using (exists (
     select 1 from public.invoices i
     where i.id = invoice_items.invoice_id and public.is_shop_member(i.shop_id)
+  ));
+create policy "invoice_items_insert" on public.invoice_items
+  for insert with check (exists (
+    select 1 from public.invoices i
+    where i.id = invoice_items.invoice_id and public.is_shop_member(i.shop_id)
+  ));
+create policy "invoice_items_admin_update" on public.invoice_items
+  for update using (exists (
+    select 1 from public.invoices i
+    where i.id = invoice_items.invoice_id and public.is_shop_admin(i.shop_id)
   ))
   with check (exists (
     select 1 from public.invoices i
-    where i.id = invoice_items.invoice_id and public.is_shop_member(i.shop_id)
+    where i.id = invoice_items.invoice_id and public.is_shop_admin(i.shop_id)
+  ));
+create policy "invoice_items_admin_delete" on public.invoice_items
+  for delete using (exists (
+    select 1 from public.invoices i
+    where i.id = invoice_items.invoice_id and public.is_shop_admin(i.shop_id)
   ));
 
 alter table public.purchase_items enable row level security;
 drop policy if exists "purchase_items_rw" on public.purchase_items;
-create policy "purchase_items_rw" on public.purchase_items
-  for all
-  using (exists (
+drop policy if exists "purchase_items_select" on public.purchase_items;
+drop policy if exists "purchase_items_insert" on public.purchase_items;
+drop policy if exists "purchase_items_admin_update" on public.purchase_items;
+drop policy if exists "purchase_items_admin_delete" on public.purchase_items;
+create policy "purchase_items_select" on public.purchase_items
+  for select using (exists (
     select 1 from public.purchases p
     where p.id = purchase_items.purchase_id and public.is_shop_member(p.shop_id)
+  ));
+create policy "purchase_items_insert" on public.purchase_items
+  for insert with check (exists (
+    select 1 from public.purchases p
+    where p.id = purchase_items.purchase_id and public.is_shop_member(p.shop_id)
+  ));
+create policy "purchase_items_admin_update" on public.purchase_items
+  for update using (exists (
+    select 1 from public.purchases p
+    where p.id = purchase_items.purchase_id and public.is_shop_admin(p.shop_id)
   ))
   with check (exists (
     select 1 from public.purchases p
-    where p.id = purchase_items.purchase_id and public.is_shop_member(p.shop_id)
+    where p.id = purchase_items.purchase_id and public.is_shop_admin(p.shop_id)
+  ));
+create policy "purchase_items_admin_delete" on public.purchase_items
+  for delete using (exists (
+    select 1 from public.purchases p
+    where p.id = purchase_items.purchase_id and public.is_shop_admin(p.shop_id)
   ));
 
 -- Atomic single-sale push RPC: saves invoice + items + payments + stock_movements

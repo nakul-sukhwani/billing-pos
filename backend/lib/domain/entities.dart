@@ -261,6 +261,9 @@ class InvoiceTemplate {
   final bool isDefault;
   final Map<String, dynamic> config;
 
+  String get theme => (config['theme'] as String?) ?? 'classic';
+  String get orientation => (config['orientation'] as String?) ?? 'portrait';
+  bool get isLandscape => orientation == 'landscape';
   String get headerTitle =>
       (config['header_title'] as String?) ?? 'TAX INVOICE';
   String get accentHex => (config['accent_color'] as String?) ?? '#0F6B4E';
@@ -884,6 +887,28 @@ class DailySeriesPoint {
   final int expensesPaise;
 }
 
+class TopProductRow {
+  const TopProductRow({
+    required this.productId,
+    required this.name,
+    required this.size,
+    required this.unit,
+    required this.qtyMilli,
+    required this.revenuePaise,
+    required this.stockMilli,
+    required this.lowStockThreshold,
+  });
+
+  final String productId;
+  final String name;
+  final String size;
+  final String unit;
+  final int qtyMilli;
+  final int revenuePaise;
+  final int stockMilli;
+  final int lowStockThreshold;
+}
+
 class DashboardSnapshot {
   const DashboardSnapshot({
     required this.rangeDays,
@@ -899,6 +924,12 @@ class DashboardSnapshot {
     required this.partialInvoiceCount,
     required this.unpaidInvoiceCount,
     required this.series,
+    this.prevSalesPaise = 0,
+    this.prevPurchasesPaise = 0,
+    this.prevExpensesPaise = 0,
+    this.lowStockCount = 0,
+    this.creditNoteCount = 0,
+    this.topProducts = const [],
   });
 
   final int rangeDays;
@@ -914,4 +945,10 @@ class DashboardSnapshot {
   final int partialInvoiceCount;
   final int unpaidInvoiceCount;
   final List<DailySeriesPoint> series;
+  final int prevSalesPaise;
+  final int prevPurchasesPaise;
+  final int prevExpensesPaise;
+  final int lowStockCount;
+  final int creditNoteCount;
+  final List<TopProductRow> topProducts;
 }

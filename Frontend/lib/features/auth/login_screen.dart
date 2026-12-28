@@ -2,6 +2,7 @@
 library;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shopbill_backend/shopbill_backend.dart';
 
@@ -70,12 +71,182 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
               username: _usernameCtrl.text.trim(),
               password: _passwordCtrl.text,
             );
+      if (_needsSetup) {
+        final code = await widget.env.store.issueAdminRecoveryCode(actor: user);
+        if (mounted) {
+          await _showRecoveryCodeDialog(
+            title: 'Save Your Admin Recovery Code',
+            code: code,
+            subtitle:
+                'Write this down and keep it offline. It lets you reset the '
+                'admin password without internet, and will not be shown again.',
+          );
+        }
+      }
       ref.read(dataRevisionProvider.notifier).bump();
       ref.read(currentUserProvider.notifier).setUser(user);
     } catch (e) {
       setState(() => _error = e.toString());
     } finally {
       if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  Future<void> _showRecoveryCodeDialog({
+    required String title,
+    required String code,
+    required String subtitle,
+  }) async {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(subtitle, style: const TextStyle(fontSize: 13)),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: ShopBillColors.subtleRow,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: ShopBillColors.ledgerBorder),
+                ),
+                child: SelectableText(
+                  code,
+                  style: tabularNumberStyle.copyWith(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 14,
+                    color: ShopBillColors.ink,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          OutlinedButton.icon(
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: code));
+              ScaffoldMessenger.of(ctx).showSnackBar(
+                const SnackBar(content: Text('Recovery code copied.')),
+              );
+            },
+            icon: const Icon(Icons.copy, size: 16),
+            label: const Text('Copy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('I Saved It'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openForgotAdminPassword() async {
+    final userCtrl = TextEditingController(text: _usernameCtrl.text.trim());
+    final codeCtrl = TextEditingController();
+    final newPwdCtrl = TextEditingController();
+    String? modalErr;
+    bool busy = false;
+
+    final newCode = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModal) => AlertDialog(
+          title: const Text('Reset Admin Password'),
+          content: SizedBox(
+            width: 380,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: userCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Admin Username',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: codeCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'One-Time Recovery Code',
+                    hintText: 'SBREC-...',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: newPwdCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'New Password (6+ chars)',
+                  ),
+                ),
+                if (modalErr != null) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    modalErr!,
+                    style: const TextStyle(
+                      color: ShopBillColors.dangerInk,
+                      fontSize: 12.5,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: busy ? null : () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setModal(() {
+                        busy = true;
+                        modalErr = null;
+                      });
+                      try {
+                        final rotated = await widget.env.store
+                            .resetAdminPasswordWithRecoveryCode(
+                              username: userCtrl.text.trim(),
+                              recoveryCode: codeCtrl.text.trim(),
+                              newPassword: newPwdCtrl.text,
+                            );
+                        if (ctx.mounted) Navigator.pop(ctx, rotated);
+                      } catch (e) {
+                        setModal(() {
+                          busy = false;
+                          modalErr = e.toString();
+                        });
+                      }
+                    },
+              child: Text(busy ? '...' : 'Reset Password'),
+            ),
+          ],
+        ),
+      ),
+    );
+    userCtrl.dispose();
+    codeCtrl.dispose();
+    newPwdCtrl.dispose();
+
+    if (newCode != null && mounted) {
+      await _showRecoveryCodeDialog(
+        title: 'Password Reset — Save New Recovery Code',
+        code: newCode,
+        subtitle:
+            'Your old recovery code has been invalidated. Write down this '
+            'new code and sign in with your new password.',
+      );
     }
   }
 
@@ -204,6 +375,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                             : (_needsSetup ? s.t('start_app') : s.t('sign_in')),
                       ),
                     ),
+                    if (!_needsSetup) ...[
+                      const SizedBox(height: 8),
+                      TextButton(
+                        onPressed: _submitting
+                            ? null
+                            : _openForgotAdminPassword,
+                        child: const Text('Forgot Admin Password?'),
+                      ),
+                    ],
                   ],
                 ),
               ),

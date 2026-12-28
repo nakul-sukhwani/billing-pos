@@ -390,6 +390,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   SegmentedButton<int>(
+                    style: SegmentedButton.styleFrom(
+                      backgroundColor: ShopBillColors.surface,
+                      selectedBackgroundColor: ShopBillColors.sidebar,
+                      selectedForegroundColor: Colors.white,
+                      foregroundColor: ShopBillColors.ink,
+                      side: const BorderSide(
+                        color: ShopBillColors.ledgerBorder,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(
+                          ShopBillSpace.radiusSm,
+                        ),
+                      ),
+                      minimumSize: const Size(0, 40),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                    ),
+                    showSelectedIcon: false,
                     segments: const [
                       ButtonSegment(value: 7, label: Text('7d')),
                       ButtonSegment(value: 14, label: Text('14d')),
@@ -405,6 +422,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     style: FilledButton.styleFrom(
                       backgroundColor: ShopBillColors.cta,
                       foregroundColor: Colors.white,
+                      minimumSize: const Size(0, 40),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(
+                          ShopBillSpace.radiusSm,
+                        ),
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
                     ),
                     onPressed: () => _navTo(1),
                     icon: const Icon(Icons.add, size: 18),
@@ -416,16 +440,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           ),
           const SizedBox(height: 14),
 
-          // Quick action strip — every feature reachable from the first screen
+          // Focused shortcut strip — only actions not already in header/sidebar
           Wrap(
             spacing: 8,
             runSpacing: 8,
             children: [
-              _QuickActionChip(
-                icon: Icons.point_of_sale,
-                label: s.t('new_invoice'),
-                onTap: () => _navTo(1),
-              ),
               _QuickActionChip(
                 icon: Icons.add_box_outlined,
                 label: s.t('add_product'),
@@ -445,26 +464,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 icon: Icons.account_balance_wallet_outlined,
                 label: s.t('add_expense'),
                 onTap: _openAddExpense,
-              ),
-              _QuickActionChip(
-                icon: Icons.people_outline,
-                label: s.t('nav_customers'),
-                onTap: () => _navTo(4),
-              ),
-              _QuickActionChip(
-                icon: Icons.local_shipping_outlined,
-                label: s.t('nav_suppliers'),
-                onTap: () => _navTo(5),
-              ),
-              _QuickActionChip(
-                icon: Icons.analytics_outlined,
-                label: s.t('nav_reports'),
-                onTap: () => _navTo(6),
-              ),
-              _QuickActionChip(
-                icon: Icons.settings_outlined,
-                label: s.t('nav_settings'),
-                onTap: () => _navTo(7),
               ),
             ],
           ),
@@ -491,10 +490,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         title: s.t('overdue_bills'),
                         value: formatRupees(snap.overdueTotalPaise),
                         subtitle:
-                            '${snap.overdueInvoiceCount} bills · ${snap.overdueCustomerCount} customers',
+                            '${snap.overdueInvoiceCount} ${snap.overdueInvoiceCount == 1 ? 'bill' : 'bills'} · '
+                            '${snap.overdueCustomerCount} ${snap.overdueCustomerCount == 1 ? 'customer' : 'customers'}',
                         icon: Icons.error_outline,
-                        background: ShopBillColors.dangerBg,
+                        background: ShopBillColors.surface,
                         accent: ShopBillColors.dangerInk,
+                        emphasizeAccent: true,
                       ),
                     ),
                   ),
@@ -508,6 +509,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       icon: Icons.trending_up,
                       background: ShopBillColors.surface,
                       accent: ShopBillColors.primary,
+                      delta: _computeDelta(
+                        snap.totalSalesPaise,
+                        snap.prevSalesPaise,
+                      ),
+                      sparkline: snap.series.map((p) => p.salesPaise).toList(),
                     ),
                   ),
                   SizedBox(
@@ -519,6 +525,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       icon: Icons.shopping_bag_outlined,
                       background: ShopBillColors.surface,
                       accent: ShopBillColors.secondary,
+                      delta: _computeDelta(
+                        snap.totalPurchasesPaise,
+                        snap.prevPurchasesPaise,
+                      ),
+                      sparkline: snap.series
+                          .map((p) => p.purchasesPaise)
+                          .toList(),
                     ),
                   ),
                   SizedBox(
@@ -533,6 +546,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         icon: Icons.receipt_outlined,
                         background: ShopBillColors.surface,
                         accent: ShopBillColors.cta,
+                        delta: _computeDelta(
+                          snap.totalExpensesPaise,
+                          snap.prevExpensesPaise,
+                        ),
+                        sparkline: snap.series
+                            .map((p) => p.expensesPaise)
+                            .toList(),
                       ),
                     ),
                   ),
@@ -572,7 +592,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Sales vs Purchase (${snap.rangeDays}d)',
+                        'Cash Flow Breakdown (${snap.rangeDays}d)',
                         style: const TextStyle(
                           fontSize: 15,
                           fontWeight: FontWeight.w700,
@@ -602,6 +622,107 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               }
               return Column(
                 children: [barCard, const SizedBox(height: 12), donutCard],
+              );
+            },
+          ),
+          const SizedBox(height: 16),
+
+          // Analytics Split Row: Top Selling Products + Quick Actions Rail
+          LayoutBuilder(
+            builder: (_, c) {
+              final topProductsCard = _TopSellingProductsCard(
+                title: '${s.t('top_selling_products')} (${snap.rangeDays}d)',
+                rows: snap.topProducts,
+                onViewAll: () => _navTo(3),
+              );
+              final netFlowPaise =
+                  snap.totalSalesPaise -
+                  snap.totalPurchasesPaise -
+                  snap.totalExpensesPaise;
+              final collectPct = snap.totalSalesPaise <= 0
+                  ? 0
+                  : ((snap.totalCollectedPaise * 100) / snap.totalSalesPaise)
+                        .round()
+                        .clamp(0, 100);
+              final railCard = _QuickActionsRailCard(
+                title: s.t('quick_actions'),
+                netFlowPaise: netFlowPaise,
+                collectionPct: collectPct,
+                rangeDays: snap.rangeDays,
+                onNewInvoice: () => _navTo(1),
+                onPurchaseEntry: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) =>
+                        PurchaseEntryScreen(env: widget.env, user: widget.user),
+                  ),
+                ),
+              );
+              if (c.maxWidth >= 980) {
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(flex: 3, child: topProductsCard),
+                    const SizedBox(width: 12),
+                    Expanded(flex: 2, child: railCard),
+                  ],
+                );
+              }
+              return Column(
+                children: [
+                  topProductsCard,
+                  const SizedBox(height: 12),
+                  railCard,
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: 16),
+
+          // 3 Bottom Mini-Stat Cards (DotKrafts summary strip adapted for ShopBill)
+          LayoutBuilder(
+            builder: (_, c) {
+              final cols = c.maxWidth >= 780 ? 3 : 1;
+              final cardW = (c.maxWidth - (cols - 1) * 12) / cols;
+              return Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: [
+                  SizedBox(
+                    width: cardW,
+                    child: _MiniStatCard(
+                      label: s.t('overdue_customers'),
+                      count: snap.overdueCustomerCount,
+                      sublabel: formatRupees(snap.overdueTotalPaise),
+                      accent: ShopBillColors.dangerInk,
+                      actionLabel: s.t('view_details'),
+                      onTap: () => _navTo(4),
+                    ),
+                  ),
+                  SizedBox(
+                    width: cardW,
+                    child: _MiniStatCard(
+                      label: s.t('low_stock_items'),
+                      count: snap.lowStockCount,
+                      sublabel: snap.lowStockCount == 0
+                          ? 'All stocked'
+                          : 'Needs reorder',
+                      accent: ShopBillColors.warningInk,
+                      actionLabel: s.t('view_details'),
+                      onTap: () => _navTo(3),
+                    ),
+                  ),
+                  SizedBox(
+                    width: cardW,
+                    child: _MiniStatCard(
+                      label: s.t('credit_notes'),
+                      count: snap.creditNoteCount,
+                      sublabel: 'Last ${snap.rangeDays}d',
+                      accent: ShopBillColors.secondary,
+                      actionLabel: s.t('view_details'),
+                      onTap: () => _navTo(2),
+                    ),
+                  ),
+                ],
               );
             },
           ),
@@ -879,6 +1000,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   }
 }
 
+class _DeltaInfo {
+  const _DeltaInfo(this.label, this.positive);
+  final String label;
+  final bool positive;
+}
+
+_DeltaInfo? _computeDelta(int current, int previous) {
+  if (previous <= 0 && current <= 0) return null;
+  if (previous <= 0) return const _DeltaInfo('New', true);
+  final pct = (((current - previous) * 100) / previous).round();
+  if (pct == 0) return const _DeltaInfo('0%', true);
+  return _DeltaInfo(pct > 0 ? '+$pct%' : '$pct%', pct >= 0);
+}
+
 class _KpiCard extends StatelessWidget {
   const _KpiCard({
     required this.title,
@@ -887,6 +1022,9 @@ class _KpiCard extends StatelessWidget {
     required this.icon,
     required this.background,
     required this.accent,
+    this.emphasizeAccent = false,
+    this.delta,
+    this.sparkline,
   });
 
   final String title;
@@ -895,56 +1033,649 @@ class _KpiCard extends StatelessWidget {
   final IconData icon;
   final Color background;
   final Color accent;
+  final bool emphasizeAccent;
+  final _DeltaInfo? delta;
+  final List<int>? sparkline;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: background,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: background == ShopBillColors.dangerBg
-              ? accent.withValues(alpha: 0.25)
-              : ShopBillColors.ledgerBorder,
+    final borderColor = emphasizeAccent
+        ? accent.withValues(alpha: 0.35)
+        : ShopBillColors.ledgerBorder;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        decoration: BoxDecoration(
+          color: background,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: borderColor),
         ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        child: IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Container(width: emphasizeAccent ? 4 : 3, color: accent),
               Expanded(
-                child: Text(
-                  title,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: ShopBillColors.ink,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              title,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: ShopBillColors.muted,
+                              ),
+                            ),
+                          ),
+                          Container(
+                            width: 30,
+                            height: 30,
+                            decoration: BoxDecoration(
+                              color: accent.withValues(alpha: 0.10),
+                              borderRadius: BorderRadius.circular(
+                                ShopBillSpace.radiusSm,
+                              ),
+                            ),
+                            child: Icon(icon, color: accent, size: 17),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              value,
+                              style: tabularNumberStyle.copyWith(
+                                fontSize: 22,
+                                fontWeight: FontWeight.w700,
+                                color: emphasizeAccent
+                                    ? accent
+                                    : ShopBillColors.ink,
+                              ),
+                            ),
+                          ),
+                          if (delta != null)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: delta!.positive
+                                    ? ShopBillColors.primary.withValues(
+                                        alpha: 0.10,
+                                      )
+                                    : ShopBillColors.dangerBg,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                delta!.label,
+                                style: tabularNumberStyle.copyWith(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: delta!.positive
+                                      ? ShopBillColors.primary
+                                      : ShopBillColors.dangerInk,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              subtitle,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: ShopBillColors.muted,
+                              ),
+                            ),
+                          ),
+                          if (sparkline != null && sparkline!.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 8),
+                              child: MiniSparkline(
+                                values: sparkline!,
+                                color: accent,
+                                width: 64,
+                                height: 24,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
               ),
-              Icon(icon, color: accent, size: 20),
             ],
           ),
-          const SizedBox(height: 10),
-          Text(
-            value,
-            style: tabularNumberStyle.copyWith(
-              fontSize: 22,
-              fontWeight: FontWeight.w700,
-              color: background == ShopBillColors.dangerBg
-                  ? accent
-                  : ShopBillColors.ink,
+        ),
+      ),
+    );
+  }
+}
+
+class _TopSellingProductsCard extends StatelessWidget {
+  const _TopSellingProductsCard({
+    required this.title,
+    required this.rows,
+    required this.onViewAll,
+  });
+
+  final String title;
+  final List<TopProductRow> rows;
+  final VoidCallback onViewAll;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: ShopBillColors.ink,
+                  ),
+                ),
+                TextButton(
+                  onPressed: onViewAll,
+                  child: const Text('All Products'),
+                ),
+              ],
             ),
+            const SizedBox(height: 8),
+            if (rows.isEmpty)
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 24,
+                ),
+                decoration: BoxDecoration(
+                  color: ShopBillColors.subtleRow,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Text(
+                  'No product sales recorded in this period yet.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: ShopBillColors.muted, fontSize: 13),
+                ),
+              )
+            else ...[
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 6),
+                child: Row(
+                  children: [
+                    Expanded(
+                      flex: 4,
+                      child: Text(
+                        'Product',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: ShopBillColors.muted,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      flex: 2,
+                      child: Text(
+                        'Qty',
+                        textAlign: TextAlign.right,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: ShopBillColors.muted,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      flex: 2,
+                      child: Text(
+                        'Revenue',
+                        textAlign: TextAlign.right,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: ShopBillColors.muted,
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 82,
+                      child: Text(
+                        'Stock',
+                        textAlign: TextAlign.right,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: ShopBillColors.muted,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              ...rows.map((r) {
+                final isOut = r.stockMilli <= 0;
+                final isLow =
+                    !isOut && r.stockMilli <= r.lowStockThreshold * 1000;
+                final (pillBg, pillFg, pillText) = isOut
+                    ? (ShopBillColors.dangerBg, ShopBillColors.dangerInk, 'Out')
+                    : isLow
+                    ? (
+                        ShopBillColors.warningBg,
+                        ShopBillColors.warningInk,
+                        'Low',
+                      )
+                    : (
+                        ShopBillColors.primary.withValues(alpha: 0.10),
+                        ShopBillColors.primary,
+                        'In stock',
+                      );
+                return Container(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  decoration: const BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(
+                        color: ShopBillColors.ledgerBorder,
+                        width: 0.6,
+                      ),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        flex: 4,
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 30,
+                              height: 30,
+                              decoration: BoxDecoration(
+                                color: ShopBillColors.subtleRow,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(
+                                  color: ShopBillColors.ledgerBorder,
+                                ),
+                              ),
+                              child: const Icon(
+                                Icons.inventory_2_outlined,
+                                size: 15,
+                                color: ShopBillColors.sidebar,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    r.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: ShopBillColors.ink,
+                                    ),
+                                  ),
+                                  if (r.size.isNotEmpty || r.unit.isNotEmpty)
+                                    Text(
+                                      [
+                                        r.size,
+                                        r.unit,
+                                      ].where((s) => s.isNotEmpty).join(' · '),
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        color: ShopBillColors.muted,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        flex: 2,
+                        child: Text(
+                          formatQtyMilli(r.qtyMilli),
+                          textAlign: TextAlign.right,
+                          style: tabularNumberStyle.copyWith(fontSize: 13),
+                        ),
+                      ),
+                      Expanded(
+                        flex: 2,
+                        child: Text(
+                          formatRupees(r.revenuePaise),
+                          textAlign: TextAlign.right,
+                          style: tabularNumberStyle.copyWith(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      SizedBox(
+                        width: 82,
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: pillBg,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              pillText,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: pillFg,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _QuickActionsRailCard extends StatelessWidget {
+  const _QuickActionsRailCard({
+    required this.title,
+    required this.netFlowPaise,
+    required this.collectionPct,
+    required this.rangeDays,
+    required this.onNewInvoice,
+    required this.onPurchaseEntry,
+  });
+
+  final String title;
+  final int netFlowPaise;
+  final int collectionPct;
+  final int rangeDays;
+  final VoidCallback onNewInvoice;
+  final VoidCallback onPurchaseEntry;
+
+  @override
+  Widget build(BuildContext context) {
+    final positive = netFlowPaise >= 0;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              title,
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: ShopBillColors.ink,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: _ActionTile(
+                    icon: Icons.point_of_sale_outlined,
+                    label: 'New Invoice',
+                    accent: ShopBillColors.primary,
+                    onTap: onNewInvoice,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _ActionTile(
+                    icon: Icons.shopping_cart_checkout,
+                    label: 'Purchase Entry',
+                    accent: ShopBillColors.secondary,
+                    onTap: onPurchaseEntry,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: ShopBillColors.subtleRow,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: ShopBillColors.ledgerBorder),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Net Cash Flow (${rangeDays}d)',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: ShopBillColors.muted,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${positive ? '' : '-'}${formatRupees(netFlowPaise.abs())}',
+                    style: tabularNumberStyle.copyWith(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      color: positive
+                          ? ShopBillColors.primary
+                          : ShopBillColors.dangerInk,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Collection Rate',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: ShopBillColors.muted,
+                        ),
+                      ),
+                      Text(
+                        '$collectionPct%',
+                        style: tabularNumberStyle.copyWith(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: ShopBillColors.ink,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: collectionPct / 100.0,
+                      minHeight: 6,
+                      backgroundColor: ShopBillColors.ledgerBorder,
+                      valueColor: const AlwaysStoppedAnimation<Color>(
+                        ShopBillColors.primary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ActionTile extends StatelessWidget {
+  const _ActionTile({
+    required this.icon,
+    required this.label,
+    required this.accent,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: accent.withValues(alpha: 0.08),
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 10),
+          child: Column(
+            children: [
+              Icon(icon, color: accent, size: 22),
+              const SizedBox(height: 6),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: accent,
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 6),
-          Text(
-            subtitle,
-            style: const TextStyle(fontSize: 12, color: ShopBillColors.muted),
+        ),
+      ),
+    );
+  }
+}
+
+class _MiniStatCard extends StatelessWidget {
+  const _MiniStatCard({
+    required this.label,
+    required this.count,
+    required this.sublabel,
+    required this.accent,
+    required this.actionLabel,
+    required this.onTap,
+  });
+
+  final String label;
+  final int count;
+  final String sublabel;
+  final Color accent;
+  final String actionLabel;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(ShopBillSpace.radiusMd),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              Container(
+                width: 4,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: accent,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      label,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: ShopBillColors.muted,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
+                      children: [
+                        Text(
+                          '$count',
+                          style: tabularNumberStyle.copyWith(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w700,
+                            color: ShopBillColors.ink,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            sublabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: tabularNumberStyle.copyWith(
+                              fontSize: 12,
+                              color: ShopBillColors.muted,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              Text(
+                actionLabel,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: accent,
+                ),
+              ),
+              const SizedBox(width: 2),
+              Icon(Icons.chevron_right, size: 16, color: accent),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -965,12 +1696,17 @@ class _QuickActionChip extends StatelessWidget {
   Widget build(BuildContext context) => OutlinedButton.icon(
     style: OutlinedButton.styleFrom(
       backgroundColor: ShopBillColors.surface,
-      minimumSize: const Size(0, 44),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      foregroundColor: ShopBillColors.ink,
+      side: const BorderSide(color: ShopBillColors.ledgerBorder),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(ShopBillSpace.radiusSm),
+      ),
+      minimumSize: const Size(0, 38),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
     ),
     onPressed: onTap,
-    icon: Icon(icon, size: 17, color: ShopBillColors.sidebar),
-    label: Text(label),
+    icon: Icon(icon, size: 16, color: ShopBillColors.sidebar),
+    label: Text(label, style: const TextStyle(fontWeight: FontWeight.w600)),
   );
 }
 

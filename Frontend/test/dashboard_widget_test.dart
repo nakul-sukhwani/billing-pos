@@ -36,6 +36,10 @@ void main() {
                   purchasesPaise: 80000,
                   expensesPaise: 15000,
                 ),
+                MiniSparkline(
+                  values: [10000, 40000, 25000, 60000],
+                  color: ShopBillColors.primary,
+                ),
               ],
             ),
           ),

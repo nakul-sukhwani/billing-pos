@@ -122,15 +122,24 @@ class ShopBillStore
   }
 
   Future<void> _seedTemplatesForShop(String shopId) async {
-    final existing = await db
+    final existingRows = await db
         .customSelect(
-          'SELECT COUNT(*) AS cnt FROM templates WHERE shop_id = ? AND deleted_at IS NULL',
+          'SELECT name, is_default FROM templates WHERE shop_id = ? AND deleted_at IS NULL',
           variables: [Variable.withString(shopId)],
         )
-        .getSingle();
-    if (existing.read<int>('cnt') > 0) return;
+        .get();
+    final existingNames = existingRows
+        .map((r) => r.read<String>('name').trim().toLowerCase())
+        .toSet();
+    final hasAnyDefault = existingRows.any(
+      (r) => r.read<int>('is_default') == 1,
+    );
     final now = _nowIso();
     for (final tpl in defaultTemplatesSeed) {
+      final name = tpl['name'] as String;
+      if (existingNames.contains(name.trim().toLowerCase())) continue;
+      final isDefault =
+          !hasAnyDefault && existingRows.isEmpty && (tpl['is_default'] as bool);
       await db.customStatement(
         'INSERT INTO templates (id, shop_id, name, paper_size, doc_type, version, '
         'is_default, config_json, created_at, updated_at, device_id) '
@@ -138,11 +147,11 @@ class ShopBillStore
         [
           _uuid.v4(),
           shopId,
-          tpl['name'] as String,
+          name,
           tpl['paper_size'] as String,
           tpl['doc_type'] as String,
           tpl['version'] as int,
-          (tpl['is_default'] as bool) ? 1 : 0,
+          isDefault ? 1 : 0,
           jsonEncode(tpl['config']),
           now,
           now,
@@ -539,6 +548,104 @@ class ShopBillStore
       'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
       [_uuid.v4(), shopId, key, value, now, now, deviceId],
     );
+  }
+
+  /// Issues (or rotates) a 128-bit one-time offline admin recovery code.
+  /// Stores only the PBKDF2-HMAC-SHA256 hash & salt locally in `settings`
+  /// (excluded from cloud sync via `admin_recovery_` prefix).
+  Future<String> issueAdminRecoveryCode({AppUser? actor}) async {
+    if (actor != null) _requireAdmin(actor);
+    final code = SecurityCrypto.generateRecoveryCode();
+    final normalized = SecurityCrypto.normalizeRecoveryCode(code);
+    final hashed = await SecurityCrypto.hashPassword(normalized);
+    await setSetting('admin_recovery_hash', hashed.hashB64);
+    await setSetting('admin_recovery_salt', hashed.saltB64);
+    await setSetting('admin_recovery_attempts', '0');
+    await setSetting('admin_recovery_locked_until', '');
+    return code;
+  }
+
+  /// Resets an admin's password offline using the one-time recovery code,
+  /// enforces a 5-attempt lockout, and immediately rotates to a new code.
+  Future<String> resetAdminPasswordWithRecoveryCode({
+    required String username,
+    required String recoveryCode,
+    required String newPassword,
+  }) async {
+    if (newPassword.length < 6) {
+      throw ArgumentError('Password must be at least 6 characters.');
+    }
+    final lockedUntilStr = await getSetting('admin_recovery_locked_until');
+    if (lockedUntilStr != null && lockedUntilStr.isNotEmpty) {
+      final lockedUntil = DateTime.tryParse(lockedUntilStr);
+      if (lockedUntil != null && lockedUntil.isAfter(DateTime.now().toUtc())) {
+        throw StateError('Too many failed recovery attempts. Try again later.');
+      }
+    }
+
+    final storedHash = await getSetting('admin_recovery_hash');
+    final storedSalt = await getSetting('admin_recovery_salt');
+    if (storedHash == null ||
+        storedHash.isEmpty ||
+        storedSalt == null ||
+        storedSalt.isEmpty) {
+      throw StateError('No admin recovery code is configured on this device.');
+    }
+
+    final normalized = SecurityCrypto.normalizeRecoveryCode(recoveryCode);
+    final ok = await SecurityCrypto.verifyPassword(
+      password: normalized,
+      storedHashB64: storedHash,
+      storedSaltB64: storedSalt,
+    );
+    if (!ok) {
+      final prev =
+          int.tryParse((await getSetting('admin_recovery_attempts')) ?? '0') ??
+          0;
+      final next = prev + 1;
+      await setSetting('admin_recovery_attempts', '$next');
+      if (next >= _maxFailedAttempts) {
+        final until = DateTime.now()
+            .toUtc()
+            .add(const Duration(minutes: 15))
+            .toIso8601String();
+        await setSetting('admin_recovery_locked_until', until);
+      }
+      throw StateError('Invalid recovery code.');
+    }
+
+    final cleanUser = username.trim().toLowerCase();
+    final rows = await db
+        .customSelect(
+          "SELECT id, shop_id FROM users WHERE username = ? AND role = 'admin' "
+          'AND is_active = 1 AND deleted_at IS NULL LIMIT 1',
+          variables: [Variable.withString(cleanUser)],
+        )
+        .get();
+    if (rows.isEmpty) {
+      throw StateError('Active admin username not found.');
+    }
+    final userId = rows.first.read<String>('id');
+    final shopId = rows.first.read<String>('shop_id');
+    final hashedPwd = await SecurityCrypto.hashPassword(newPassword);
+    final now = _nowIso();
+
+    await db.customStatement(
+      'UPDATE users SET password_hash = ?, password_salt = ?, '
+      'failed_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?',
+      [hashedPwd.hashB64, hashedPwd.saltB64, now, userId],
+    );
+    await _audit(
+      shopId: shopId,
+      actor: null,
+      action: 'admin_password_reset_recovery',
+      entityType: 'users',
+      entityId: userId,
+      summary: 'Offline admin password reset via one-time recovery code',
+    );
+
+    // Rotate immediately so the used code can never be replayed.
+    return issueAdminRecoveryCode();
   }
 
   // ---------------- TemplateRepository ----------------
@@ -2548,6 +2655,114 @@ WHERE c.deleted_at IS NULL
         )
         .get();
 
+    // Previous window (immediately preceding [fromDate, toDate]) for real % deltas.
+    String fmtDate(DateTime d) =>
+        '${d.year.toString().padLeft(4, '0')}-'
+        '${d.month.toString().padLeft(2, '0')}-'
+        '${d.day.toString().padLeft(2, '0')}';
+    final prevEnd = today.subtract(Duration(days: safeDays));
+    final prevStart = prevEnd.subtract(Duration(days: safeDays - 1));
+    final prevFromDate = fmtDate(prevStart);
+    final prevToDate = fmtDate(prevEnd);
+
+    final prevSalesRow = await db
+        .customSelect(
+          'SELECT COALESCE(SUM(grand_total_paise), 0) AS total FROM invoices '
+          'WHERE invoice_date >= ? AND invoice_date <= ? '
+          "AND status != 'cancelled' AND deleted_at IS NULL",
+          variables: [
+            Variable.withString(prevFromDate),
+            Variable.withString(prevToDate),
+          ],
+        )
+        .getSingle();
+    final prevPurchaseRow = await db
+        .customSelect(
+          'SELECT COALESCE(SUM(total_paise), 0) AS total FROM purchases '
+          'WHERE purchase_date >= ? AND purchase_date <= ? AND deleted_at IS NULL',
+          variables: [
+            Variable.withString(prevFromDate),
+            Variable.withString(prevToDate),
+          ],
+        )
+        .getSingle();
+    final prevExpenseRow = await db
+        .customSelect(
+          'SELECT COALESCE(SUM(amount_paise), 0) AS total FROM expenses '
+          'WHERE expense_date >= ? AND expense_date <= ? AND deleted_at IS NULL',
+          variables: [
+            Variable.withString(prevFromDate),
+            Variable.withString(prevToDate),
+          ],
+        )
+        .getSingle();
+
+    // Top 5 selling products in the selected window + live stock level.
+    final topRows = await db
+        .customSelect(
+          'SELECT '
+          "COALESCE(ii.product_id, '') AS pid, "
+          'MAX(ii.product_name_snapshot) AS name, '
+          "COALESCE(MAX(p.size), '') AS size, "
+          'MAX(ii.unit_snapshot) AS unit, '
+          'COALESCE(SUM(ii.qty_milli), 0) AS qty_milli, '
+          'COALESCE(SUM(ii.line_total_paise), 0) AS revenue_paise, '
+          'COALESCE(MAX(p.low_stock_threshold), 0) AS low_thr, '
+          'COALESCE((SELECT SUM(sm.qty_delta_milli) FROM stock_movements sm '
+          '  WHERE sm.product_id = ii.product_id AND sm.deleted_at IS NULL), 0) AS stock_milli '
+          'FROM invoice_items ii '
+          'JOIN invoices i ON i.id = ii.invoice_id '
+          'LEFT JOIN products p ON p.id = ii.product_id '
+          'WHERE i.invoice_date >= ? AND i.invoice_date <= ? '
+          "AND i.status != 'cancelled' AND i.deleted_at IS NULL AND ii.deleted_at IS NULL "
+          'GROUP BY COALESCE(ii.product_id, ii.product_name_snapshot) '
+          'ORDER BY revenue_paise DESC LIMIT 5',
+          variables: [
+            Variable.withString(fromDate),
+            Variable.withString(toDate),
+          ],
+        )
+        .get();
+    final topProducts = topRows
+        .map(
+          (r) => TopProductRow(
+            productId: r.read<String>('pid'),
+            name: r.read<String>('name'),
+            size: r.read<String>('size'),
+            unit: r.read<String>('unit'),
+            qtyMilli: r.read<int>('qty_milli'),
+            revenuePaise: r.read<int>('revenue_paise'),
+            stockMilli: r.read<int>('stock_milli'),
+            lowStockThreshold: r.read<int>('low_thr'),
+          ),
+        )
+        .toList();
+
+    final lowStockRow = await db
+        .customSelect(
+          'SELECT COUNT(*) AS cnt FROM ('
+          '  SELECT p.id, p.low_stock_threshold, '
+          '  COALESCE(SUM(sm.qty_delta_milli), 0) AS stock_milli '
+          '  FROM products p '
+          '  LEFT JOIN stock_movements sm ON sm.product_id = p.id AND sm.deleted_at IS NULL '
+          '  WHERE p.is_active = 1 AND p.deleted_at IS NULL '
+          '  GROUP BY p.id '
+          '  HAVING stock_milli <= p.low_stock_threshold * 1000'
+          ')',
+        )
+        .getSingle();
+
+    final creditNoteRow = await db
+        .customSelect(
+          'SELECT COUNT(*) AS cnt FROM credit_notes '
+          'WHERE note_date >= ? AND note_date <= ? AND deleted_at IS NULL',
+          variables: [
+            Variable.withString(fromDate),
+            Variable.withString(toDate),
+          ],
+        )
+        .getSingle();
+
     final salesMap = <String, int>{
       for (final r in salesRows) r.read<String>('d'): r.read<int>('total'),
     };
@@ -2608,6 +2823,12 @@ WHERE c.deleted_at IS NULL
       partialInvoiceCount: partialCount,
       unpaidInvoiceCount: unpaidCount,
       series: series,
+      prevSalesPaise: prevSalesRow.read<int>('total'),
+      prevPurchasesPaise: prevPurchaseRow.read<int>('total'),
+      prevExpensesPaise: prevExpenseRow.read<int>('total'),
+      lowStockCount: lowStockRow.read<int>('cnt'),
+      creditNoteCount: creditNoteRow.read<int>('cnt'),
+      topProducts: topProducts,
     );
   }
 

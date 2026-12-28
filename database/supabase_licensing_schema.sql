@@ -178,6 +178,80 @@ end;
 $$;
 revoke execute on function public.atomic_transfer_license(uuid, text, text, text, text, integer) from public, anon, authenticated;
 
+-- Atomic device registration + renewal-secret rotation:
+-- Locks the license row FOR UPDATE so concurrent activations cannot exceed max_devices.
+-- If the device already has a renewal_secret_hash and the caller supplies a stale/mismatched
+-- secret (neither current nor previous retry hash), raises CLONE_DETECTED (409).
+create or replace function public.atomic_register_device(
+  p_license_id uuid,
+  p_device_id text,
+  p_platform text,
+  p_device_label text,
+  p_max_devices integer,
+  p_prev_secret_hash text default null,
+  p_next_secret_hash text default null
+)
+returns text
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_row public.license_devices%rowtype;
+  v_count integer;
+begin
+  perform 1 from public.licenses where id = p_license_id for update;
+
+  select * into v_row
+  from public.license_devices
+  where license_id = p_license_id and device_id = p_device_id;
+
+  if found then
+    -- Enforce rotation only when a renewal secret is stored and caller provided one
+    -- (keeps initial pilot lifetime offline activations backward-compatible).
+    if v_row.renewal_secret_hash is not null
+       and p_prev_secret_hash is not null
+       and v_row.renewal_secret_hash <> p_prev_secret_hash
+       and coalesce(v_row.prev_renewal_secret_hash, '') <> p_prev_secret_hash then
+      raise exception 'CLONE_DETECTED' using errcode = 'P0003';
+    end if;
+
+    update public.license_devices
+    set platform = p_platform,
+        device_label = coalesce(p_device_label, ''),
+        last_activated_at = now(),
+        prev_renewal_secret_hash = case
+          when p_next_secret_hash is not null then v_row.renewal_secret_hash
+          else v_row.prev_renewal_secret_hash
+        end,
+        renewal_secret_hash = coalesce(p_next_secret_hash, v_row.renewal_secret_hash)
+    where id = v_row.id;
+
+    return 'updated';
+  end if;
+
+  select count(*) into v_count
+  from public.license_devices
+  where license_id = p_license_id;
+
+  if v_count >= p_max_devices then
+    raise exception 'DEVICE_LIMIT' using errcode = 'P0004';
+  end if;
+
+  insert into public.license_devices (
+    license_id, device_id, platform, device_label,
+    renewal_secret_hash, last_activated_at
+  )
+  values (
+    p_license_id, p_device_id, p_platform, coalesce(p_device_label, ''),
+    p_next_secret_hash, now()
+  );
+
+  return 'inserted';
+end;
+$$;
+revoke execute on function public.atomic_register_device(uuid, text, text, text, integer, text, text) from public, anon, authenticated;
+
 drop policy if exists "licenses_select_own" on public.licenses;
 create policy "licenses_select_own"
   on public.licenses for select

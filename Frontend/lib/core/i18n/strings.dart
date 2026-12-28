@@ -85,6 +85,12 @@ class S {
       'upload_signature': 'Upload Signature',
       'save_changes': 'Save Changes',
       'load_samples': 'Load Sample Items',
+      'top_selling_products': 'Top Selling Products',
+      'quick_actions': 'Quick Actions',
+      'overdue_customers': 'Overdue Customers',
+      'low_stock_items': 'Low Stock Items',
+      'credit_notes': 'Credit Notes',
+      'view_details': 'View Details',
     },
     AppLang.hi: {
       'app_title': 'शॉपबिल',
@@ -161,6 +167,12 @@ class S {
       'upload_signature': 'हस्ताक्षर लगाएं',
       'save_changes': 'सेव करें',
       'load_samples': 'सैंपल सामान जोड़ें',
+      'top_selling_products': 'सबसे ज्यादा बिकने वाला सामान',
+      'quick_actions': 'त्वरित कार्य',
+      'overdue_customers': 'बाकी ग्राहक',
+      'low_stock_items': 'कम स्टॉक सामान',
+      'credit_notes': 'क्रेडिट नोट',
+      'view_details': 'विवरण देखें',
     },
   };
 }

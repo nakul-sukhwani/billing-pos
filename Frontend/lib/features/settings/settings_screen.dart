@@ -7,6 +7,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
+import 'package:printing/printing.dart';
 import 'package:shopbill_backend/shopbill_backend.dart';
 
 import '../../core/i18n/strings.dart';
@@ -203,6 +204,31 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     },
                   ),
                   const SizedBox(height: 10),
+                  if (tpl.paperSize == 'A4' || tpl.paperSize == 'A5') ...[
+                    DropdownButtonFormField<String>(
+                      initialValue:
+                          (cfg['orientation'] as String?) == 'landscape'
+                          ? 'landscape'
+                          : 'portrait',
+                      decoration: const InputDecoration(
+                        labelText: 'Orientation',
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'portrait',
+                          child: Text('Portrait'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'landscape',
+                          child: Text('Landscape'),
+                        ),
+                      ],
+                      onChanged: (v) {
+                        if (v != null) setModal(() => cfg['orientation'] = v);
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                  ],
                   DropdownButtonFormField<String>(
                     initialValue:
                         [
@@ -210,6 +236,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           '#165A8A',
                           '#1A2630',
                           '#1C242B',
+                          '#8B3A2B',
                         ].contains(cfg['accent_color'])
                         ? cfg['accent_color'] as String
                         : '#0F6B4E',
@@ -232,6 +259,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       DropdownMenuItem(
                         value: '#1C242B',
                         child: Text('Print Black (#1C242B)'),
+                      ),
+                      DropdownMenuItem(
+                        value: '#8B3A2B',
+                        child: Text('Terracotta (#8B3A2B)'),
                       ),
                     ],
                     onChanged: (v) {
@@ -289,36 +320,38 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
-  Future<void> _testPrint(InvoiceTemplate tpl) async {
-    final sample = Invoice(
+  Invoice _buildSampleInvoice({DocMode? docModeOverride}) {
+    final mode = docModeOverride ?? _docMode;
+    final isTax = mode == DocMode.taxInvoice;
+    return Invoice(
       id: 'preview',
       shopId: _shop!.id,
       invoiceNumber: '${_shop!.invoicePrefix}-2627-00001',
       invoiceSeq: 1,
       financialYear: '2627',
-      docMode: _docMode,
+      docMode: mode,
       supplyType: SupplyType.intra,
       placeOfSupply: '${_shop!.stateCode}-${_shop!.stateName}',
       invoiceDate: '2026-12-20',
       customerName: 'Sample Customer',
       customerPhone: '9876543210',
-      subtotalPaise: 120000,
-      itemDiscountPaise: 0,
+      subtotalPaise: 158000,
+      itemDiscountPaise: 5000,
       billDiscountType: DiscountType.amount,
       billDiscountValue: 0,
       billDiscountPaise: 0,
-      taxableTotalPaise: 114286,
-      cgstPaise: 2857,
-      sgstPaise: 2857,
+      taxableTotalPaise: isTax ? 145714 : 153000,
+      cgstPaise: isTax ? 3643 : 0,
+      sgstPaise: isTax ? 3643 : 0,
       igstPaise: 0,
       roundOffPaise: 0,
-      grandTotalPaise: 120000,
+      grandTotalPaise: 153000,
       paidPaise: 120000,
-      duePaise: 0,
-      paymentStatus: 'paid',
+      duePaise: 33000,
+      paymentStatus: 'partial',
       status: InvoiceStatus.active,
       termsSnapshot: _shop!.termsText,
-      items: const [
+      items: [
         InvoiceItem(
           id: '1',
           productName: 'Cotton Printed Saree',
@@ -328,19 +361,39 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           mrpPaise: 140000,
           costPricePaise: 70000,
           unitPricePaise: 120000,
-          discountPaise: 0,
-          taxablePaise: 114286,
-          gstRateBps: 500,
-          cgstPaise: 2857,
-          sgstPaise: 2857,
+          discountPaise: 5000,
+          taxablePaise: isTax ? 109524 : 115000,
+          gstRateBps: isTax ? 500 : 0,
+          cgstPaise: isTax ? 2738 : 0,
+          sgstPaise: isTax ? 2738 : 0,
           igstPaise: 0,
-          lineTotalPaise: 120000,
+          lineTotalPaise: 115000,
+        ),
+        InvoiceItem(
+          id: '2',
+          productName: 'Silk Blouse Piece',
+          hsnCode: '5007',
+          unit: 'PCS',
+          qtyMilli: 1000,
+          mrpPaise: 45000,
+          costPricePaise: 24000,
+          unitPricePaise: 38000,
+          discountPaise: 0,
+          taxablePaise: isTax ? 36190 : 38000,
+          gstRateBps: isTax ? 500 : 0,
+          cgstPaise: isTax ? 905 : 0,
+          sgstPaise: isTax ? 905 : 0,
+          igstPaise: 0,
+          lineTotalPaise: 38000,
         ),
       ],
     );
+  }
+
+  Future<void> _testPrint(InvoiceTemplate tpl) async {
     await InvoicePdfRenderer.printInvoice(
       shop: _shop!,
-      invoice: sample,
+      invoice: _buildSampleInvoice(),
       template: tpl,
       mediaRootDir: widget.env.mediaDir,
     );
@@ -952,74 +1005,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ],
                 ),
 
-                // 2. Invoice Templates
-                ListView.separated(
-                  padding: const EdgeInsets.all(16),
-                  itemCount: _templates.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 10),
-                  itemBuilder: (_, i) {
-                    final tpl = _templates[i];
-                    return Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(14),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  '${tpl.name} (v${tpl.version})',
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w700,
-                                    fontSize: 15,
-                                  ),
-                                ),
-                                if (tpl.isDefault)
-                                  const Chip(label: Text('DEFAULT')),
-                              ],
-                            ),
-                            Text(
-                              'Paper: ${tpl.paperSize} · Logo: ${tpl.logoPosition} · Accent: ${tpl.accentHex}',
-                            ),
-                            const SizedBox(height: 10),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: [
-                                OutlinedButton.icon(
-                                  onPressed: () => _testPrint(tpl),
-                                  icon: const Icon(
-                                    Icons.print_outlined,
-                                    size: 16,
-                                  ),
-                                  label: Text(s.t('test_print')),
-                                ),
-                                if (isAdmin)
-                                  OutlinedButton.icon(
-                                    onPressed: () => _customizeTemplate(tpl),
-                                    icon: const Icon(Icons.tune, size: 16),
-                                    label: const Text('Customize'),
-                                  ),
-                                if (isAdmin && !tpl.isDefault)
-                                  FilledButton(
-                                    onPressed: () async {
-                                      await widget.env.store.saveTemplateConfig(
-                                        actor: widget.user,
-                                        templateId: tpl.id,
-                                        config: tpl.config,
-                                        setDefault: true,
-                                      );
-                                      await _load();
-                                    },
-                                    child: const Text('Set Default'),
-                                  ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
+                // 2. Invoice Templates Gallery + Live PDF Preview
+                _TemplatesGalleryView(
+                  templates: _templates,
+                  shop: _shop!,
+                  mediaRootDir: widget.env.mediaDir,
+                  isAdmin: isAdmin,
+                  defaultDocMode: _docMode,
+                  testPrintLabel: s.t('test_print'),
+                  buildSampleInvoice: (mode) =>
+                      _buildSampleInvoice(docModeOverride: mode),
+                  onTestPrint: _testPrint,
+                  onCustomize: _customizeTemplate,
+                  onSetDefault: (tpl) async {
+                    await widget.env.store.saveTemplateConfig(
+                      actor: widget.user,
+                      templateId: tpl.id,
+                      config: tpl.config,
+                      setDefault: true,
                     );
+                    await _load();
+                    _toast('${tpl.name} set as default template.');
                   },
                 ),
 
@@ -1797,6 +1803,468 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
           ),
         ],
       ],
+    );
+  }
+}
+
+Color _parseAccentColor(String hex) {
+  final clean = hex.replaceAll('#', '').trim();
+  if (clean.length == 6) {
+    final val = int.tryParse(clean, radix: 16);
+    if (val != null) return Color(0xFF000000 | val);
+  }
+  return ShopBillColors.primary;
+}
+
+class _TemplatesGalleryView extends StatefulWidget {
+  const _TemplatesGalleryView({
+    required this.templates,
+    required this.shop,
+    required this.mediaRootDir,
+    required this.isAdmin,
+    required this.defaultDocMode,
+    required this.testPrintLabel,
+    required this.buildSampleInvoice,
+    required this.onTestPrint,
+    required this.onCustomize,
+    required this.onSetDefault,
+  });
+
+  final List<InvoiceTemplate> templates;
+  final Shop shop;
+  final String mediaRootDir;
+  final bool isAdmin;
+  final DocMode defaultDocMode;
+  final String testPrintLabel;
+  final Invoice Function(DocMode) buildSampleInvoice;
+  final Future<void> Function(InvoiceTemplate) onTestPrint;
+  final Future<void> Function(InvoiceTemplate) onCustomize;
+  final Future<void> Function(InvoiceTemplate) onSetDefault;
+
+  @override
+  State<_TemplatesGalleryView> createState() => _TemplatesGalleryViewState();
+}
+
+class _TemplatesGalleryViewState extends State<_TemplatesGalleryView> {
+  static const _filters = ['All', 'A4', 'A5', '80mm', '58mm'];
+  String _paperFilter = 'All';
+  String? _selectedId;
+  late DocMode _previewDocMode;
+
+  @override
+  void initState() {
+    super.initState();
+    _previewDocMode = widget.defaultDocMode;
+    _ensureSelection();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TemplatesGalleryView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _ensureSelection();
+  }
+
+  void _ensureSelection() {
+    if (widget.templates.isEmpty) {
+      _selectedId = null;
+      return;
+    }
+    if (_selectedId == null ||
+        !widget.templates.any((t) => t.id == _selectedId)) {
+      final def = widget.templates.where((t) => t.isDefault);
+      _selectedId = def.isNotEmpty ? def.first.id : widget.templates.first.id;
+    }
+  }
+
+  List<InvoiceTemplate> get _filtered => _paperFilter == 'All'
+      ? widget.templates
+      : widget.templates.where((t) => t.paperSize == _paperFilter).toList();
+
+  String _previewKey(InvoiceTemplate tpl) =>
+      '${tpl.id}-v${tpl.version}-${_previewDocMode.name}-'
+      '${tpl.theme}-${tpl.orientation}-${tpl.accentHex}-${tpl.logoPosition}-'
+      '${tpl.showHsn}-${tpl.showMrp}-${tpl.showDiscount}-${tpl.showTaxSplit}-'
+      '${tpl.showSignature}-${tpl.showUpiQr}-${tpl.showBankDetails}-'
+      '${tpl.showAmountWords}-${tpl.showTerms}-${tpl.headerTitle}';
+
+  Future<void> _openMobilePreview(InvoiceTemplate tpl) async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog.fullscreen(
+        child: Scaffold(
+          appBar: AppBar(
+            title: Text(tpl.name),
+            actions: [
+              IconButton(
+                tooltip: widget.testPrintLabel,
+                onPressed: () => widget.onTestPrint(tpl),
+                icon: const Icon(Icons.print_outlined),
+              ),
+            ],
+          ),
+          body: _buildPreviewPane(
+            tpl,
+            compact: true,
+            onClose: () {
+              Navigator.pop(ctx);
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPreviewPane(
+    InvoiceTemplate tpl, {
+    bool compact = false,
+    VoidCallback? onClose,
+  }) {
+    final accent = _parseAccentColor(tpl.accentHex);
+    return Card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(14),
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 10,
+              runSpacing: 10,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 12,
+                      height: 12,
+                      decoration: BoxDecoration(
+                        color: accent,
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '${tpl.name} (v${tpl.version})',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 15,
+                            color: ShopBillColors.ink,
+                          ),
+                        ),
+                        Text(
+                          'Paper: ${tpl.paperSize} (${tpl.orientation}) · Theme: ${tpl.theme} · Logo: ${tpl.logoPosition}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: ShopBillColors.muted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                SegmentedButton<DocMode>(
+                  showSelectedIcon: false,
+                  style: SegmentedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    selectedBackgroundColor: ShopBillColors.sidebar,
+                    selectedForegroundColor: Colors.white,
+                  ),
+                  segments: const [
+                    ButtonSegment(
+                      value: DocMode.taxInvoice,
+                      label: Text('Tax Invoice'),
+                    ),
+                    ButtonSegment(
+                      value: DocMode.billOfSupply,
+                      label: Text('Bill of Supply'),
+                    ),
+                  ],
+                  selected: {_previewDocMode},
+                  onSelectionChanged: (sel) =>
+                      setState(() => _previewDocMode = sel.first),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (tpl.isDefault)
+                  const Chip(
+                    label: Text('DEFAULT TEMPLATE'),
+                    visualDensity: VisualDensity.compact,
+                  )
+                else if (widget.isAdmin)
+                  FilledButton.icon(
+                    onPressed: () async {
+                      await widget.onSetDefault(tpl);
+                      onClose?.call();
+                    },
+                    icon: const Icon(Icons.check_circle_outline, size: 16),
+                    label: const Text('Use as Default'),
+                  ),
+                if (widget.isAdmin)
+                  OutlinedButton.icon(
+                    onPressed: () => widget.onCustomize(tpl),
+                    icon: const Icon(Icons.tune, size: 16),
+                    label: const Text('Customize'),
+                  ),
+                OutlinedButton.icon(
+                  onPressed: () => widget.onTestPrint(tpl),
+                  icon: const Icon(Icons.print_outlined, size: 16),
+                  label: Text(widget.testPrintLabel),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: Container(
+              color: ShopBillColors.paper,
+              child: PdfPreview(
+                key: ValueKey(_previewKey(tpl)),
+                canChangeOrientation: false,
+                canChangePageFormat: false,
+                canDebug: false,
+                allowPrinting: !compact,
+                allowSharing: false,
+                useActions: false,
+                loadingWidget: const Center(child: CircularProgressIndicator()),
+                pdfPreviewPageDecoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(4),
+                  boxShadow: [
+                    BoxShadow(
+                      color: ShopBillColors.ink.withValues(alpha: 0.12),
+                      blurRadius: 12,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                build: (_) => InvoicePdfRenderer.buildInvoicePdf(
+                  shop: widget.shop,
+                  invoice: widget.buildSampleInvoice(_previewDocMode),
+                  template: tpl,
+                  mediaRootDir: widget.mediaRootDir,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFilterBar() {
+    return Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: [
+        for (final f in _filters)
+          ChoiceChip(
+            label: Text(f),
+            selected: _paperFilter == f,
+            selectedColor: ShopBillColors.sidebarActive,
+            visualDensity: VisualDensity.compact,
+            onSelected: (_) {
+              setState(() {
+                _paperFilter = f;
+                final list = _filtered;
+                if (list.isNotEmpty && !list.any((t) => t.id == _selectedId)) {
+                  _selectedId = list.first.id;
+                }
+              });
+            },
+          ),
+      ],
+    );
+  }
+
+  Widget _buildTemplateTile(InvoiceTemplate tpl, {required bool isWide}) {
+    final selected = tpl.id == _selectedId;
+    final accent = _parseAccentColor(tpl.accentHex);
+    return Material(
+      color: selected
+          ? ShopBillColors.sidebarActive.withValues(alpha: 0.35)
+          : ShopBillColors.surface,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () {
+          setState(() => _selectedId = tpl.id);
+          if (!isWide) _openMobilePreview(tpl);
+        },
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected
+                  ? ShopBillColors.sidebar
+                  : ShopBillColors.ledgerBorder,
+              width: selected ? 1.5 : 1,
+            ),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 4,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: accent,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            tpl.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13.5,
+                              color: ShopBillColors.ink,
+                            ),
+                          ),
+                        ),
+                        if (tpl.isDefault)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: ShopBillColors.sidebar,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Text(
+                              'DEFAULT',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '${tpl.paperSize} · ${tpl.orientation == 'landscape' ? 'Landscape' : 'Portrait'} · ${tpl.theme}',
+                      style: tabularNumberStyle.copyWith(
+                        fontSize: 11.5,
+                        color: ShopBillColors.muted,
+                      ),
+                    ),
+                    if (!isWide) ...[
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Text(
+                            'Tap to Preview',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: accent,
+                            ),
+                          ),
+                          const Spacer(),
+                          if (widget.isAdmin && !tpl.isDefault)
+                            TextButton(
+                              onPressed: () => widget.onSetDefault(tpl),
+                              child: const Text('Set Default'),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final list = _filtered;
+    final selectedMatches = list.where((t) => t.id == _selectedId);
+    final selected = selectedMatches.isNotEmpty
+        ? selectedMatches.first
+        : (list.isNotEmpty ? list.first : null);
+
+    return LayoutBuilder(
+      builder: (_, c) {
+        final isWide = c.maxWidth >= 900;
+        final listPane = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildFilterBar(),
+            const SizedBox(height: 8),
+            Text(
+              '${list.length} template${list.length == 1 ? '' : 's'} — click any to preview live',
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: ShopBillColors.muted,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: ListView.separated(
+                itemCount: list.length,
+                separatorBuilder: (_, _) => const SizedBox(height: 8),
+                itemBuilder: (_, i) =>
+                    _buildTemplateTile(list[i], isWide: isWide),
+              ),
+            ),
+          ],
+        );
+
+        if (!isWide) {
+          return Padding(padding: const EdgeInsets.all(16), child: listPane);
+        }
+
+        return Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(width: 340, child: listPane),
+              const SizedBox(width: 14),
+              Expanded(
+                child: selected == null
+                    ? const Card(
+                        child: Center(
+                          child: Text(
+                            'No templates match this paper size.',
+                            style: TextStyle(color: ShopBillColors.muted),
+                          ),
+                        ),
+                      )
+                    : _buildPreviewPane(selected),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

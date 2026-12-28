@@ -125,6 +125,7 @@ bool _isLocalOnlySettingKey(String key) =>
     key.startsWith('supabase_') ||
     key.startsWith('sync_') ||
     key.startsWith('license_') ||
+    key.startsWith('admin_recovery_') ||
     key == 'backup_folder';
 
 class SupabaseSyncService {
@@ -749,6 +750,17 @@ class SupabaseSyncService {
           "VALUES (?, ?, 'pending', ?, ?, ?) ON CONFLICT(entity_type, entity_id) DO NOTHING",
           [t.name, id, invNo, now, now],
         );
+        // Never orphan an invoice child if the parent invoice's clock skewed behind lastSyncedAt.
+        if (t.name == 'invoice_items' || t.name == 'payments') {
+          final parentInvId = r['invoice_id'] as String?;
+          if (parentInvId != null && parentInvId.isNotEmpty) {
+            await db.customStatement(
+              'INSERT INTO sync_outbox (entity_type, entity_id, status, invoice_number, created_at, updated_at) '
+              "VALUES ('invoices', ?, 'pending', '', ?, ?) ON CONFLICT(entity_type, entity_id) DO NOTHING",
+              [parentInvId, now, now],
+            );
+          }
+        }
       }
     }
   }

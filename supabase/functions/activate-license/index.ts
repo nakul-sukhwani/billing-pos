@@ -1,3 +1,4 @@
+// @ts-nocheck -- Deno Edge Function (types resolved by Deno / Supabase runtime, not Node TS).
 // Supabase Edge Function: activate-license (Deno / TypeScript)
 // Keeps the Ed25519 private signing key strictly server-side in Supabase Secrets.
 //
@@ -41,6 +42,14 @@ async function sha256Hex(text: string): Promise<string> {
     .join("");
 }
 
+function generateRenewalSecretHex(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 function timingSafeEqualHex(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -69,7 +78,13 @@ function normalizeSeedToPkcs8(rawSecret: string): Uint8Array {
 
 async function signCanonicalPayload(payload: Record<string, unknown>, seedB64: string): Promise<string> {
   const pkcs8 = normalizeSeedToPkcs8(seedB64);
-  const key = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    pkcs8.slice().buffer,
+    { name: "Ed25519" },
+    false,
+    ["sign"],
+  );
   // Exact field order matching Dart's LicensePayload.toCanonicalJson()
   const canonical = JSON.stringify({
     v: payload.v,
@@ -84,7 +99,7 @@ async function signCanonicalPayload(payload: Record<string, unknown>, seedB64: s
   return bytesToB64(new Uint8Array(sig));
 }
 
-Deno.serve(async (req) => {
+Deno.serve(async (req: Request) => {
   if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
   const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
@@ -111,6 +126,7 @@ Deno.serve(async (req) => {
   const deviceLabel = String(body.device_label ?? "").trim();
   const oldDeviceId = String(body.old_device_id ?? "").trim();
   const excludeSeries = String(body.exclude_series ?? "").trim().toUpperCase();
+  const clientRenewalSecret = String(body.renewal_secret ?? "").trim();
 
   if (!licenseKey || !deviceId) return json({ error: "license_key and device_id required" }, 400);
   if (action === "activate_key" && !activationKey) {
@@ -178,9 +194,10 @@ Deno.serve(async (req) => {
 
   if (licErr) return json({ error: "Failed to load license" }, 500);
   if (!lic) {
+    // Uniform 403 prevents serial-key enumeration across all actions.
     return (action === "activate_key" || action === "allocate_series")
       ? json({ error: "Invalid serial or activation key." }, 403)
-      : json({ error: "License key not found" }, 404);
+      : json({ error: "Invalid license key or credentials." }, 403);
   }
 
   if (action === "activate_key" || (action === "allocate_series" && activationKey)) {
@@ -209,11 +226,12 @@ Deno.serve(async (req) => {
       .select("device_id, series_code")
       .eq("license_id", lic.id);
     if (usedErr) return json({ error: "Failed to load device series" }, 500);
-    const existingRow = (usedRows ?? []).find((r) => r.device_id === deviceId);
+    const rows = (usedRows ?? []) as Array<{ device_id: string; series_code: string }>;
+    const existingRow = rows.find((r) => r.device_id === deviceId);
     if (existingRow && existingRow.series_code !== excludeSeries) {
       return json({ series_code: existingRow.series_code });
     }
-    const used = new Set((usedRows ?? []).map((r) => String(r.series_code).toUpperCase()));
+    const used = new Set(rows.map((r) => String(r.series_code).toUpperCase()));
     if (excludeSeries) used.add(excludeSeries);
     const candidates: string[] = [];
     for (let c = 65; c <= 90; c++) candidates.push(String.fromCharCode(c));
@@ -264,8 +282,7 @@ Deno.serve(async (req) => {
     .select("device_id, platform, device_label, last_activated_at")
     .eq("license_id", lic.id);
   if (devErr) return json({ error: "Failed to load registered devices" }, 500);
-  const existing = devices ?? [];
-  const alreadyBound = existing.some((d) => d.device_id === deviceId);
+  const existing = (devices ?? []) as Array<{ device_id: string }>;
 
   // Sign before mutating license_devices so a signing/secret error never leaves a half-bound device.
   const payload = {
@@ -285,6 +302,7 @@ Deno.serve(async (req) => {
     return json({ error: `Signing failed: ${msg}` }, 500);
   }
 
+  let nextRenewalSecret: string | null = null;
   if (action === "transfer") {
     if (!oldDeviceId) return json({ error: "old_device_id required for transfer" }, 400);
     if (oldDeviceId === deviceId) {
@@ -307,54 +325,52 @@ Deno.serve(async (req) => {
       }
       return json({ error: "Transfer failed" }, 500);
     }
-  } else if (alreadyBound) {
-    const { error: updErr } = await admin
-      .from("license_devices")
-      .update({ platform, device_label: deviceLabel, last_activated_at: new Date().toISOString() })
-      .eq("license_id", lic.id)
-      .eq("device_id", deviceId);
-    if (updErr) return json({ error: "Failed to update device record" }, 500);
-  } else if (existing.length < lic.max_devices) {
-    const { error: insErr } = await admin.from("license_devices").insert({
-      license_id: lic.id,
-      device_id: deviceId,
-      platform,
-      device_label: deviceLabel,
+  } else {
+    nextRenewalSecret = generateRenewalSecretHex();
+    const prevSecretHash = clientRenewalSecret
+      ? await sha256Hex(clientRenewalSecret)
+      : null;
+    const nextSecretHash = await sha256Hex(nextRenewalSecret);
+
+    const { error: regErr } = await admin.rpc("atomic_register_device", {
+      p_license_id: lic.id,
+      p_device_id: deviceId,
+      p_platform: platform,
+      p_device_label: deviceLabel,
+      p_max_devices: lic.max_devices,
+      p_prev_secret_hash: prevSecretHash,
+      p_next_secret_hash: nextSecretHash,
     });
-    if (insErr) return json({ error: "Failed to register device" }, 500);
-    // shortcut: post-insert recount guards concurrent overflow; move to a Postgres RPC if contention grows.
-    const { count: afterCount, error: afterErr } = await admin
-      .from("license_devices")
-      .select("id", { count: "exact", head: true })
-      .eq("license_id", lic.id);
-    if (afterErr) return json({ error: "Failed to verify device count" }, 500);
-    if ((afterCount ?? 0) > lic.max_devices) {
-      await admin.from("license_devices").delete().eq("license_id", lic.id).eq("device_id", deviceId);
-      return action === "activate_key"
-        ? json({ error: "This license is permanently allocated to another device." }, 409)
-        : json(
-          {
-            error: `License is already active on ${lic.max_devices}/${lic.max_devices} device(s).`,
-            devices: existing,
-          },
+    if (regErr) {
+      if (regErr.message?.includes("CLONE_DETECTED")) {
+        return json(
+          { error: "Renewal token mismatch — possible cloned license detected." },
           409,
         );
+      }
+      if (regErr.message?.includes("DEVICE_LIMIT")) {
+        return action === "activate_key"
+          ? json({ error: "This license is permanently allocated to another device." }, 409)
+          : json(
+            {
+              error: `License is already active on ${lic.max_devices}/${lic.max_devices} device(s).`,
+              devices: existing,
+            },
+            409,
+          );
+      }
+      return json({ error: "Failed to register device" }, 500);
     }
-  } else {
-    return action === "activate_key"
-      ? json({ error: "This license is permanently allocated to another device." }, 409)
-      : json(
-        {
-          error: `License is already active on ${existing.length}/${lic.max_devices} device(s).`,
-          devices: existing,
-        },
-        409,
-      );
   }
 
   const companyProfile =
     lic.company_profile && typeof lic.company_profile === "object"
       ? lic.company_profile
       : null;
-  return json({ payload, sig, company_profile: companyProfile });
+  return json({
+    payload,
+    sig,
+    company_profile: companyProfile,
+    ...(nextRenewalSecret ? { renewal_secret: nextRenewalSecret } : {}),
+  });
 });

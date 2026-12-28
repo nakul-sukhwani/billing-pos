@@ -390,7 +390,12 @@ class _LicenseBanner extends StatelessWidget {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-      color: isExpired ? ShopBillColors.dangerBg : ShopBillColors.warningBg,
+      decoration: BoxDecoration(
+        color: isExpired ? ShopBillColors.dangerBg : ShopBillColors.warningBg,
+        border: const Border(
+          bottom: BorderSide(color: ShopBillColors.ledgerBorder),
+        ),
+      ),
       child: Row(
         children: [
           Icon(

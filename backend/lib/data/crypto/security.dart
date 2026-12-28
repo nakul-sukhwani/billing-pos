@@ -42,6 +42,21 @@ class SecurityCrypto {
     return key;
   }
 
+  /// Generates a 128-bit CSPRNG one-time admin recovery code.
+  /// Format: `SBREC-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX` (32 uppercase hex chars).
+  static String generateRecoveryCode() {
+    final bytes = _randomBytes(16);
+    final hex = bytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0').toUpperCase())
+        .join();
+    return 'SBREC-${hex.substring(0, 8)}-${hex.substring(8, 16)}'
+        '-${hex.substring(16, 24)}-${hex.substring(24, 32)}';
+  }
+
+  /// Normalizes user-entered recovery codes (ignores spaces, hyphens, and case).
+  static String normalizeRecoveryCode(String raw) =>
+      raw.replaceAll(RegExp(r'[\s\-]'), '').toUpperCase();
+
   /// Returns `(base64Hash, base64Salt)` using PBKDF2-HMAC-SHA256 (310,000 iters).
   static Future<({String hashB64, String saltB64})> hashPassword(
     String password,
