@@ -9,6 +9,7 @@ import 'dart:io';
 import 'package:drift/drift.dart' show Variable;
 
 import '../database/app_database.dart';
+import '../licensing/license_verifier.dart';
 
 class SyncException implements Exception {
   const SyncException(this.message, {this.statusCode});
@@ -131,7 +132,8 @@ bool _isLocalOnlySettingKey(String key) =>
 class SupabaseSyncService {
   SupabaseSyncService({
     required this.projectUrl,
-    required this.anonKey,
+    this.anonKey = '',
+    this.authBaseUrl = '',
     HttpClient? httpClient,
     this.retryBaseDelay = const Duration(milliseconds: 400),
   }) : _client = httpClient ?? HttpClient() {
@@ -140,6 +142,7 @@ class SupabaseSyncService {
 
   final String projectUrl;
   final String anonKey;
+  final String authBaseUrl;
   final HttpClient _client;
   final Duration retryBaseDelay;
 
@@ -149,6 +152,19 @@ class SupabaseSyncService {
         ? trimmed.substring(0, trimmed.length - 1)
         : trimmed;
   }
+
+  String get _resolvedAuthUrl {
+    final explicit = authBaseUrl.trim();
+    if (explicit.isNotEmpty) {
+      return explicit.endsWith('/')
+          ? explicit.substring(0, explicit.length - 1)
+          : explicit;
+    }
+    if (_baseUrl.contains('.neon.tech')) return kDefaultNeonAuthUrl;
+    return '';
+  }
+
+  bool get _isNeon => _resolvedAuthUrl.isNotEmpty;
 
   void close() => _client.close(force: false);
 
@@ -164,7 +180,9 @@ class SupabaseSyncService {
       try {
         final uri = Uri.parse('$_baseUrl$pathAndQuery');
         final req = await _client.openUrl(method, uri);
-        req.headers.set('apikey', anonKey.trim());
+        if (anonKey.trim().isNotEmpty) {
+          req.headers.set('apikey', anonKey.trim());
+        }
         req.headers.set('Content-Type', 'application/json');
         req.headers.set('Accept', 'application/json');
         if (bearerToken != null && bearerToken.isNotEmpty) {
@@ -208,10 +226,93 @@ class SupabaseSyncService {
     throw const SyncException('Sync request failed after retries.');
   }
 
+  Future<({int status, String body, HttpHeaders headers})> _authHttp({
+    required String method,
+    required String url,
+    String? cookieHeader,
+    Object? body,
+  }) async {
+    final req = await _client.openUrl(method, Uri.parse(url));
+    req.headers.set('Content-Type', 'application/json');
+    req.headers.set('Accept', 'application/json');
+    req.headers.set('Origin', 'http://localhost:3000');
+    if (cookieHeader != null && cookieHeader.isNotEmpty) {
+      req.headers.set('Cookie', cookieHeader);
+    }
+    if (body != null) req.write(jsonEncode(body));
+    final res = await req.close();
+    return (
+      status: res.statusCode,
+      body: await utf8.decodeStream(res),
+      headers: res.headers,
+    );
+  }
+
+  Future<SupabaseSession> _neonAuthSession({
+    required String path,
+    required Map<String, dynamic> body,
+    required String fallbackEmail,
+  }) async {
+    final res = await _authHttp(
+      method: 'POST',
+      url: '$_resolvedAuthUrl$path',
+      body: body,
+    );
+    if (res.status < 200 || res.status >= 300) {
+      throw SyncException(
+        'Neon Auth HTTP ${res.status}: ${res.body}',
+        statusCode: res.status,
+      );
+    }
+    final data = res.body.trim().isEmpty
+        ? <String, dynamic>{}
+        : jsonDecode(res.body) as Map<String, dynamic>;
+    final user = (data['user'] as Map<String, dynamic>?) ?? const {};
+    final cookies = (res.headers[HttpHeaders.setCookieHeader] ?? const [])
+        .map((c) => c.split(';').first.trim())
+        .where((c) => c.isNotEmpty)
+        .join('; ');
+    var jwt = res.headers.value('set-auth-jwt') ?? '';
+    if (jwt.isEmpty && cookies.isNotEmpty) {
+      final tokRes = await _authHttp(
+        method: 'GET',
+        url: '$_resolvedAuthUrl/token',
+        cookieHeader: cookies,
+      );
+      if (tokRes.status >= 200 && tokRes.status < 300) {
+        final tokJson = jsonDecode(tokRes.body) as Map<String, dynamic>;
+        jwt = (tokJson['token'] as String?) ?? '';
+      }
+    }
+    if (jwt.isEmpty) {
+      throw const SyncException(
+        'Account created! Verify your email first, then Sign In.',
+      );
+    }
+    return SupabaseSession(
+      accessToken: jwt,
+      refreshToken: cookies,
+      userId: (user['id'] as String?) ?? '',
+      email: (user['email'] as String?) ?? fallbackEmail,
+    );
+  }
+
   Future<SupabaseSession> signUp({
     required String email,
     required String password,
   }) async {
+    if (_isNeon) {
+      final clean = email.trim();
+      return _neonAuthSession(
+        path: '/sign-up/email',
+        body: {
+          'name': clean.split('@').first,
+          'email': clean,
+          'password': password,
+        },
+        fallbackEmail: clean,
+      );
+    }
     final data = await _request(
       method: 'POST',
       pathAndQuery: '/auth/v1/signup',
@@ -237,6 +338,14 @@ class SupabaseSyncService {
     required String email,
     required String password,
   }) async {
+    if (_isNeon) {
+      final clean = email.trim();
+      return _neonAuthSession(
+        path: '/sign-in/email',
+        body: {'email': clean, 'password': password},
+        fallbackEmail: clean,
+      );
+    }
     final data = await _request(
       method: 'POST',
       pathAndQuery: '/auth/v1/token?grant_type=password',
@@ -252,6 +361,30 @@ class SupabaseSyncService {
   }
 
   Future<SupabaseSession> refreshSession(SupabaseSession current) async {
+    if (_isNeon) {
+      final tokRes = await _authHttp(
+        method: 'GET',
+        url: '$_resolvedAuthUrl/token',
+        cookieHeader: current.refreshToken,
+      );
+      if (tokRes.status < 200 || tokRes.status >= 300) {
+        throw SyncException(
+          'Session expired (${tokRes.status}). Please sign in again.',
+          statusCode: tokRes.status,
+        );
+      }
+      final tokJson = jsonDecode(tokRes.body) as Map<String, dynamic>;
+      final jwt = (tokJson['token'] as String?) ?? '';
+      if (jwt.isEmpty) {
+        throw const SyncException('Session expired. Please sign in again.');
+      }
+      return SupabaseSession(
+        accessToken: jwt,
+        refreshToken: current.refreshToken,
+        userId: current.userId,
+        email: current.email,
+      );
+    }
     final data = await _request(
       method: 'POST',
       pathAndQuery: '/auth/v1/token?grant_type=refresh_token',

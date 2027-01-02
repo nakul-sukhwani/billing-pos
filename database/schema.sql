@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS products (
   group_id TEXT REFERENCES product_groups(id),
   name TEXT NOT NULL,
   name_hi TEXT DEFAULT '',
+  print_name TEXT DEFAULT '',
+  brand TEXT DEFAULT '',
   barcode TEXT UNIQUE,
   sku TEXT DEFAULT '',
   category TEXT NOT NULL DEFAULT 'General',
@@ -94,6 +96,7 @@ CREATE TABLE IF NOT EXISTS products (
 CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);
 CREATE INDEX IF NOT EXISTS idx_products_name ON products(name);
 CREATE INDEX IF NOT EXISTS idx_products_group ON products(group_id);
+CREATE INDEX IF NOT EXISTS idx_products_brand ON products(brand);
 CREATE INDEX IF NOT EXISTS idx_products_supplier ON products(supplier_id);
 
 CREATE TABLE IF NOT EXISTS product_variants (

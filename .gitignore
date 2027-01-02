@@ -43,3 +43,5 @@ database/media/logos/*
 database/media/products/*
 database/media/signatures/*
 !database/**/.gitkeep
+.neon
+node_modules/

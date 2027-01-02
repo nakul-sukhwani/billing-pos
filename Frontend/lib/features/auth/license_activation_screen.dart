@@ -89,17 +89,20 @@ class _LicenseActivationScreenState
   }
 
   Future<String> _projectUrl() async {
-    final saved = await widget.env.store.getSetting('supabase_url');
-    return (saved != null && saved.trim().isNotEmpty)
-        ? saved.trim()
-        : kDefaultSupabaseUrl;
+    final saved = (await widget.env.store.getSetting('supabase_url'))?.trim();
+    if (saved != null && saved.isNotEmpty && saved.contains('.neon.tech')) {
+      return saved;
+    }
+    return kDefaultNeonApiUrl;
   }
 
   Future<void> _activateWithKeyPair() async {
+    final url = await _projectUrl();
+    final isNeon = url.contains('.neon.tech');
     final anon = _anonKey();
     final serial = _serialKeyCtrl.text.trim().toUpperCase();
     final activation = _activationKeyCtrl.text.trim().toUpperCase();
-    if (anon.isEmpty) {
+    if (!isNeon && anon.isEmpty) {
       setState(() => _error = 'Enter your Supabase Anon Public Key.');
       return;
     }
@@ -113,7 +116,7 @@ class _LicenseActivationScreenState
       _status = null;
       _limitDevices = const [];
     });
-    final svc = LicenseService(projectUrl: await _projectUrl(), anonKey: anon);
+    final svc = LicenseService(projectUrl: url, anonKey: isNeon ? '' : anon);
     try {
       final result = await svc.activateWithKeys(
         serialKey: serial,
@@ -192,10 +195,16 @@ class _LicenseActivationScreenState
   }
 
   Future<void> _sendOtp() async {
+    final url = await _projectUrl();
+    final isNeon = url.contains('.neon.tech');
     final anon = _anonKey();
     final email = _emailCtrl.text.trim();
-    if (anon.isEmpty || email.isEmpty) {
-      setState(() => _error = 'Enter your Supabase Anon Key and Email.');
+    if ((!isNeon && anon.isEmpty) || email.isEmpty) {
+      setState(
+        () => _error = isNeon
+            ? 'Enter your Owner Email.'
+            : 'Enter your Supabase Anon Key and Email.',
+      );
       return;
     }
     setState(() {
@@ -203,10 +212,12 @@ class _LicenseActivationScreenState
       _error = null;
       _status = null;
     });
-    final svc = LicenseService(projectUrl: await _projectUrl(), anonKey: anon);
+    final svc = LicenseService(projectUrl: url, anonKey: isNeon ? '' : anon);
     try {
       await svc.sendEmailOtp(email: email);
-      await widget.env.store.setSetting('supabase_anon_key', anon);
+      if (!isNeon && anon.isNotEmpty) {
+        await widget.env.store.setSetting('supabase_anon_key', anon);
+      }
       await widget.env.store.setSetting('supabase_email', email);
       if (!mounted) return;
       setState(() {
@@ -386,16 +397,6 @@ class _LicenseActivationScreenState
                     ),
                     const SizedBox(height: 16),
                     if (_useKeyPair) ...[
-                      if (kDefaultSupabaseAnonKey.isEmpty) ...[
-                        TextField(
-                          controller: _anonKeyCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Supabase Anon Public Key',
-                            isDense: true,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                      ],
                       TextField(
                         controller: _serialKeyCtrl,
                         textCapitalization: TextCapitalization.characters,
@@ -430,23 +431,13 @@ class _LicenseActivationScreenState
                       ),
                       const SizedBox(height: 6),
                       const Text(
-                        'Both keys are verified once and pre-fill your company settings (editable in Settings). Daily billing stays 100% offline.',
+                        'Verified once against Neon Cloud API and pre-fills your company settings (editable in Settings). Daily billing stays 100% offline.',
                         style: TextStyle(
                           fontSize: 11.5,
                           color: ShopBillColors.muted,
                         ),
                       ),
                     ] else if (_session == null) ...[
-                      if (kDefaultSupabaseAnonKey.isEmpty) ...[
-                        TextField(
-                          controller: _anonKeyCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Supabase Anon Public Key',
-                            isDense: true,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                      ],
                       TextField(
                         controller: _emailCtrl,
                         keyboardType: TextInputType.emailAddress,

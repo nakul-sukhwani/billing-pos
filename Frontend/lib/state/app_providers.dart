@@ -121,6 +121,137 @@ class DataRevisionNotifier extends Notifier<int> {
   void bump() => state += 1;
 }
 
+/// In-memory temporary bill snapshot (survives tab switches, clears on app exit).
+class HeldBill {
+  const HeldBill({
+    required this.id,
+    required this.label,
+    required this.heldAt,
+    required this.cart,
+    required this.customer,
+    required this.isCustomerAc,
+    required this.docMode,
+    required this.invoiceDate,
+    required this.dueDate,
+    required this.posCode,
+    required this.priceTier,
+    required this.soldByName,
+    required this.invNo,
+    required this.customerName,
+    required this.contact,
+    required this.address,
+    required this.shippingAddr,
+    required this.gstin,
+    required this.billDiscountType,
+    required this.billDiscText,
+    required this.showAddlDiscount,
+    required this.shippingChargeText,
+    required this.showShippingCharge,
+    required this.refText,
+    required this.deliveryTerms,
+    required this.privateRemarks,
+    required this.showNotes,
+    required this.showSplitPay,
+    required this.payModes,
+    required this.payAmtTexts,
+    required this.payTxnTexts,
+    required this.payDates,
+    required this.totalPaise,
+  });
+
+  final String id;
+  final String label;
+  final DateTime heldAt;
+  final List<CartLineDraft> cart;
+  final Customer? customer;
+  final bool isCustomerAc;
+  final DocMode docMode;
+  final DateTime invoiceDate;
+  final DateTime dueDate;
+  final String posCode;
+  final String priceTier;
+  final String? soldByName;
+  final String invNo;
+  final String customerName;
+  final String contact;
+  final String address;
+  final String shippingAddr;
+  final String gstin;
+  final DiscountType billDiscountType;
+  final String billDiscText;
+  final bool showAddlDiscount;
+  final String shippingChargeText;
+  final bool showShippingCharge;
+  final String refText;
+  final String deliveryTerms;
+  final String privateRemarks;
+  final bool showNotes;
+  final bool showSplitPay;
+  final List<PaymentMethod> payModes;
+  final List<String> payAmtTexts;
+  final List<String> payTxnTexts;
+  final List<DateTime> payDates;
+  final int totalPaise;
+
+  bool matchesQuery(String rawQuery) {
+    final q = rawQuery.trim().toLowerCase();
+    if (q.isEmpty) return true;
+    final cleanQ = q.replaceAll(RegExp(r'[₹,\s]'), '');
+    if (label.toLowerCase().contains(q) ||
+        customerName.toLowerCase().contains(q) ||
+        contact.toLowerCase().contains(q) ||
+        invNo.toLowerCase().contains(q) ||
+        refText.toLowerCase().contains(q)) {
+      return true;
+    }
+    if (cleanQ.isNotEmpty) {
+      final totalStr = formatRupees(
+        totalPaise,
+        includeSymbol: false,
+      ).replaceAll(',', '');
+      if (totalStr.contains(cleanQ)) return true;
+    }
+    for (final line in cart) {
+      if (line.product.name.toLowerCase().contains(q) ||
+          line.product.barcode.toLowerCase().contains(q) ||
+          line.tag.toLowerCase().contains(q) ||
+          line.description.toLowerCase().contains(q)) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+class HeldBillsNotifier extends Notifier<List<HeldBill>> {
+  int _nextId = 1;
+
+  @override
+  List<HeldBill> build() => const [];
+
+  String nextId() => 'H-${_nextId++}';
+
+  void add(HeldBill bill) => state = [bill, ...state];
+
+  HeldBill? removeById(String id) {
+    HeldBill? removed;
+    final next = <HeldBill>[];
+    for (final b in state) {
+      if (removed == null && b.id == id) {
+        removed = b;
+      } else {
+        next.add(b);
+      }
+    }
+    if (removed != null) state = next;
+    return removed;
+  }
+}
+
+final heldBillsProvider = NotifierProvider<HeldBillsNotifier, List<HeldBill>>(
+  HeldBillsNotifier.new,
+);
+
 final shopProvider = FutureProvider<Shop>((ref) async {
   ref.watch(dataRevisionProvider);
   final env = await ref.watch(appEnvProvider.future);

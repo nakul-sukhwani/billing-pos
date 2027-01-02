@@ -25,21 +25,6 @@ class BillingScreen extends ConsumerStatefulWidget {
   ConsumerState<BillingScreen> createState() => _BillingScreenState();
 }
 
-class _HeldBill {
-  _HeldBill({
-    required this.label,
-    required this.cart,
-    required this.customer,
-    required this.docMode,
-    required this.customerName,
-  });
-  final String label;
-  final List<CartLineDraft> cart;
-  final Customer? customer;
-  final DocMode docMode;
-  final String customerName;
-}
-
 class _BillingScreenState extends ConsumerState<BillingScreen> {
   // Header controllers
   final _invNoCtrl = TextEditingController();
@@ -85,7 +70,6 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
   List<Customer> _customers = [];
   List<AppUser> _staff = [];
   final List<CartLineDraft> _cart = [];
-  final List<_HeldBill> _heldBills = [];
 
   // Progressive disclosure toggles (minimal default!)
   bool _showMoreHeader = false;
@@ -802,55 +786,230 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
     }
   }
 
-  void _holdCurrentBill() {
-    if (_cart.isEmpty) return;
-    setState(() {
-      _heldBills.add(
-        _HeldBill(
-          label:
-              '${_customerNameCtrl.text.trim().isEmpty ? 'CASH' : _customerNameCtrl.text.trim()} · ${_cart.length} item(s)',
-          cart: List.of(_cart),
-          customer: _selectedCustomer,
-          docMode: _docMode,
-          customerName: _customerNameCtrl.text,
-        ),
-      );
-      _cart.clear();
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Bill held. Tap Hold icon to recall.')),
+  HeldBill _snapshotCurrentBill() {
+    final custLabel = _customerNameCtrl.text.trim().isEmpty
+        ? 'CASH'
+        : _customerNameCtrl.text.trim();
+    final preview = _previewBill();
+    return HeldBill(
+      id: ref.read(heldBillsProvider.notifier).nextId(),
+      label: '$custLabel · ${_cart.length} item(s)',
+      heldAt: DateTime.now(),
+      cart: List.of(_cart),
+      customer: _selectedCustomer,
+      isCustomerAc: _isCustomerAc,
+      docMode: _docMode,
+      invoiceDate: _invoiceDate,
+      dueDate: _dueDate,
+      posCode: _posCode,
+      priceTier: _priceTier,
+      soldByName: _soldByName,
+      invNo: _invNoCtrl.text,
+      customerName: _customerNameCtrl.text,
+      contact: _contactCtrl.text,
+      address: _addressCtrl.text,
+      shippingAddr: _shippingAddrCtrl.text,
+      gstin: _gstinCtrl.text,
+      billDiscountType: _billDiscountType,
+      billDiscText: _billDiscCtrl.text,
+      showAddlDiscount: _showAddlDiscount,
+      shippingChargeText: _shippingChargeCtrl.text,
+      showShippingCharge: _showShippingCharge,
+      refText: _refCtrl.text,
+      deliveryTerms: _deliveryTermsCtrl.text,
+      privateRemarks: _privateRemarksCtrl.text,
+      showNotes: _showNotes,
+      showSplitPay: _showSplitPay,
+      payModes: List.of(_payModes),
+      payAmtTexts: _payAmtCtrls.map((c) => c.text).toList(),
+      payTxnTexts: _payTxnCtrls.map((c) => c.text).toList(),
+      payDates: List.of(_payDates),
+      totalPaise: preview.grandTotalPaise,
     );
   }
 
-  Future<void> _recallHeldBill() async {
-    if (_heldBills.isEmpty) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('No held bills.')));
-      return;
+  void _resetBillForm() {
+    final shop = _shop;
+    _cart.clear();
+    _selectedCustomer = null;
+    _isCustomerAc = false;
+    _customerNameCtrl.text = 'CASH';
+    _contactCtrl.clear();
+    _addressCtrl.clear();
+    _shippingAddrCtrl.clear();
+    _gstinCtrl.clear();
+    _invNoCtrl.clear();
+    _docMode = shop?.docMode ?? DocMode.taxInvoice;
+    _posCode = shop?.stateCode ?? _posCode;
+    _invoiceDate = DateTime.now();
+    _dueDate = DateTime.now();
+    _priceTier = 'Retail';
+    _soldByName = widget.user.fullName;
+    _billDiscountType = DiscountType.amount;
+    _billDiscCtrl.text = '0';
+    _shippingChargeCtrl.text = '0';
+    _refCtrl.clear();
+    _deliveryTermsCtrl.text = shop?.termsText ?? '';
+    _privateRemarksCtrl.clear();
+    _showAddlDiscount = false;
+    _showShippingCharge = false;
+    _showSplitPay = false;
+    _showNotes = false;
+    _payModes
+      ..[0] = PaymentMethod.cash
+      ..[1] = PaymentMethod.upi;
+    _payAmtCtrls[0].clear();
+    _payAmtCtrls[1].clear();
+    _payTxnCtrls[0].clear();
+    _payTxnCtrls[1].clear();
+    _payDates
+      ..[0] = DateTime.now()
+      ..[1] = DateTime.now();
+    _draftProduct = null;
+    _barcodeCtrl.clear();
+    _itemNameCtrl.clear();
+    _qtyCtrl.text = '1';
+    _priceCtrl.clear();
+    _mrpCtrl.clear();
+    _discPctCtrl.text = '0';
+    _descCtrl.clear();
+    _tagCtrl.clear();
+  }
+
+  void _applyHeldBill(HeldBill h) {
+    _cart
+      ..clear()
+      ..addAll(h.cart);
+    _selectedCustomer = h.customer;
+    _isCustomerAc = h.isCustomerAc;
+    _docMode = h.docMode;
+    _invoiceDate = h.invoiceDate;
+    _dueDate = h.dueDate;
+    _posCode = h.posCode;
+    _priceTier = h.priceTier;
+    _soldByName = h.soldByName;
+    _invNoCtrl.text = h.invNo;
+    _customerNameCtrl.text = h.customerName;
+    _contactCtrl.text = h.contact;
+    _addressCtrl.text = h.address;
+    _shippingAddrCtrl.text = h.shippingAddr;
+    _gstinCtrl.text = h.gstin;
+    _billDiscountType = h.billDiscountType;
+    _billDiscCtrl.text = h.billDiscText;
+    _showAddlDiscount = h.showAddlDiscount;
+    _shippingChargeCtrl.text = h.shippingChargeText;
+    _showShippingCharge = h.showShippingCharge;
+    _refCtrl.text = h.refText;
+    _deliveryTermsCtrl.text = h.deliveryTerms;
+    _privateRemarksCtrl.text = h.privateRemarks;
+    _showNotes = h.showNotes;
+    _showSplitPay = h.showSplitPay;
+    for (var i = 0; i < 2; i++) {
+      _payModes[i] = h.payModes[i];
+      _payAmtCtrls[i].text = h.payAmtTexts[i];
+      _payTxnCtrls[i].text = h.payTxnTexts[i];
+      _payDates[i] = h.payDates[i];
     }
-    final picked = await showDialog<int>(
+  }
+
+  void _holdCurrentBill() {
+    if (_cart.isEmpty) return;
+    final held = _snapshotCurrentBill();
+    ref.read(heldBillsProvider.notifier).add(held);
+    setState(_resetBillForm);
+    _barcodeFocus.requestFocus();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Held ${held.customerName.trim().isEmpty ? 'CASH' : held.customerName.trim()} (${held.cart.length} item${held.cart.length == 1 ? '' : 's'}). Use Search to open it.',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openHeldBillsSearch() async {
+    final picked = await showDialog<HeldBill>(
       context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('Recall Held Bill'),
-        children: [
-          for (var i = 0; i < _heldBills.length; i++)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, i),
-              child: Text(_heldBills[i].label),
+      builder: (_) => const _HeldBillsSearchDialog(),
+    );
+    if (picked == null || !mounted) return;
+    await _loadHeldBillAndPromptSave(picked);
+  }
+
+  Future<void> _loadHeldBillAndPromptSave(HeldBill picked) async {
+    if (_cart.isNotEmpty) {
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Current bill has items'),
+          content: const Text(
+            'Hold the current bill before opening the selected held bill?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
+              child: const Text('Cancel'),
             ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'discard'),
+              style: TextButton.styleFrom(
+                foregroundColor: ShopBillColors.dangerInk,
+              ),
+              child: const Text('Discard current'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, 'hold'),
+              child: const Text('Hold current & open'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || choice == null || choice == 'cancel') return;
+      if (choice == 'hold') {
+        ref.read(heldBillsProvider.notifier).add(_snapshotCurrentBill());
+      }
+    }
+
+    final removed = ref.read(heldBillsProvider.notifier).removeById(picked.id);
+    if (removed == null || !mounted) return;
+    setState(() => _applyHeldBill(removed));
+
+    final name = removed.customerName.trim().isEmpty
+        ? 'CASH'
+        : removed.customerName.trim();
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Save this held bill?'),
+        content: Text(
+          '$name · ${removed.cart.length} item${removed.cart.length == 1 ? '' : 's'} · ${formatRupees(removed.totalPaise)}\n\n'
+          'Save it as an invoice now, or keep it open to review and edit.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'edit'),
+            child: const Text('Not now'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'print'),
+            icon: const Icon(Icons.print_outlined, size: 18),
+            label: const Text('Save & Print'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'save'),
+            icon: const Icon(Icons.save_outlined, size: 18),
+            label: const Text('Save Bill'),
+          ),
         ],
       ),
     );
-    if (picked != null) {
-      final h = _heldBills.removeAt(picked);
-      setState(() {
-        _cart
-          ..clear()
-          ..addAll(h.cart);
-        _selectedCustomer = h.customer;
-        _docMode = h.docMode;
-        _customerNameCtrl.text = h.customerName;
-      });
+    if (!mounted) return;
+    if (action == 'save') {
+      await _saveBill(printAfter: false);
+    } else if (action == 'print') {
+      await _saveBill(printAfter: true);
+    } else {
+      _barcodeFocus.requestFocus();
     }
   }
 
@@ -1971,7 +2130,7 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
                   Expanded(flex: 4, child: Text('ITEM', style: headerStyle)),
                   Expanded(flex: 2, child: Text('TAG', style: headerStyle)),
                   SizedBox(
-                    width: 108,
+                    width: 116,
                     child: Text(
                       'QTY',
                       textAlign: TextAlign.center,
@@ -2130,7 +2289,7 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
                                 ),
                               ),
                               SizedBox(
-                                width: 108,
+                                width: 116,
                                 child: Row(
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   children: [
@@ -2747,6 +2906,7 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
     int balancePaise, {
     required bool isCompact,
   }) {
+    final heldCount = ref.watch(heldBillsProvider).length;
     final toolIcons = <Widget>[
       IconButton(
         tooltip: 'Calculator',
@@ -2767,16 +2927,28 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
       IconButton(
         tooltip: _cart.isNotEmpty
             ? 'Hold Current Bill'
-            : 'Recall Held Bill (${_heldBills.length})',
+            : 'Held Bills ($heldCount)',
         visualDensity: isCompact
             ? VisualDensity.compact
             : VisualDensity.standard,
         icon: Badge(
-          isLabelVisible: _heldBills.isNotEmpty,
-          label: Text('${_heldBills.length}'),
+          isLabelVisible: heldCount > 0,
+          label: Text('$heldCount'),
           child: const Icon(Icons.pan_tool_outlined, size: 20),
         ),
-        onPressed: _cart.isNotEmpty ? _holdCurrentBill : _recallHeldBill,
+        onPressed: _cart.isNotEmpty ? _holdCurrentBill : _openHeldBillsSearch,
+      ),
+      IconButton(
+        tooltip: 'Search Held Bills ($heldCount)',
+        visualDensity: isCompact
+            ? VisualDensity.compact
+            : VisualDensity.standard,
+        icon: Icon(
+          Icons.search,
+          size: 20,
+          color: heldCount > 0 ? ShopBillColors.primary : null,
+        ),
+        onPressed: _openHeldBillsSearch,
       ),
       IconButton(
         tooltip: 'Refresh Data',
@@ -3061,6 +3233,227 @@ class _TotalLine extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _HeldBillsSearchDialog extends ConsumerStatefulWidget {
+  const _HeldBillsSearchDialog();
+
+  @override
+  ConsumerState<_HeldBillsSearchDialog> createState() =>
+      _HeldBillsSearchDialogState();
+}
+
+class _HeldBillsSearchDialogState
+    extends ConsumerState<_HeldBillsSearchDialog> {
+  final _searchCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  String _fmtHeldTime(DateTime dt) {
+    final h12 = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+    final mm = dt.minute.toString().padLeft(2, '0');
+    final suffix = dt.hour >= 12 ? 'PM' : 'AM';
+    return '$h12:$mm $suffix';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final allHeld = ref.watch(heldBillsProvider);
+    final query = _searchCtrl.text;
+    final filtered = allHeld.where((b) => b.matchesQuery(query)).toList();
+
+    return AlertDialog(
+      backgroundColor: ShopBillColors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(ShopBillSpace.radiusMd),
+        side: const BorderSide(color: ShopBillColors.ledgerBorder),
+      ),
+      titlePadding: const EdgeInsets.fromLTRB(20, 18, 12, 8),
+      contentPadding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+      title: Row(
+        children: [
+          const Icon(Icons.search, size: 20, color: ShopBillColors.primary),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Search Held Bills (${allHeld.length})',
+              style: const TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: ShopBillColors.ink,
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Close',
+            icon: const Icon(Icons.close, size: 20),
+            onPressed: () => Navigator.pop(context),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 520,
+        height: 360,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _searchCtrl,
+              autofocus: true,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                hintText: 'Search customer, phone, item, barcode, or amount',
+                prefixIcon: const Icon(Icons.search, size: 18),
+                suffixIcon: query.isNotEmpty
+                    ? IconButton(
+                        tooltip: 'Clear',
+                        icon: const Icon(Icons.clear, size: 18),
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          setState(() {});
+                        },
+                      )
+                    : null,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Expanded(
+              child: allHeld.isEmpty
+                  ? const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Text(
+                          'No held bills yet.\nAdd items and tap the Hold icon to park a bill while the app stays open.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: ShopBillColors.muted,
+                            height: 1.45,
+                          ),
+                        ),
+                      ),
+                    )
+                  : filtered.isEmpty
+                  ? Center(
+                      child: Text(
+                        'No held bills match "$query".',
+                        style: const TextStyle(color: ShopBillColors.muted),
+                      ),
+                    )
+                  : ListView.separated(
+                      itemCount: filtered.length,
+                      separatorBuilder: (_, _) => const Divider(
+                        height: 1,
+                        color: ShopBillColors.ledgerBorder,
+                      ),
+                      itemBuilder: (_, i) {
+                        final bill = filtered[i];
+                        final name = bill.customerName.trim().isEmpty
+                            ? 'CASH'
+                            : bill.customerName.trim();
+                        final itemsSummary = bill.cart
+                            .take(3)
+                            .map((l) => l.product.name)
+                            .join(', ');
+                        final moreCount = bill.cart.length > 3
+                            ? ' +${bill.cart.length - 3} more'
+                            : '';
+                        return Material(
+                          color: ShopBillColors.surface,
+                          child: InkWell(
+                            onTap: () => Navigator.pop(context, bill),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 10,
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Flexible(
+                                              child: Text(
+                                                name,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontWeight: FontWeight.w700,
+                                                  color: ShopBillColors.ink,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              '${bill.cart.length} item${bill.cart.length == 1 ? '' : 's'} · ${_fmtHeldTime(bill.heldAt)}',
+                                              style: tabularNumberStyle
+                                                  .copyWith(
+                                                    fontSize: 12,
+                                                    color: ShopBillColors.muted,
+                                                  ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          '$itemsSummary$moreCount${bill.contact.trim().isNotEmpty ? ' · ${bill.contact.trim()}' : ''}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 12.5,
+                                            color: ShopBillColors.muted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Text(
+                                    formatRupees(bill.totalPaise),
+                                    style: tabularNumberStyle.copyWith(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color: ShopBillColors.primary,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  IconButton(
+                                    tooltip: 'Remove held bill',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(
+                                      Icons.delete_outline,
+                                      size: 18,
+                                      color: ShopBillColors.muted,
+                                    ),
+                                    onPressed: () => ref
+                                        .read(heldBillsProvider.notifier)
+                                        .removeById(bill.id),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Held bills stay saved across tabs and clear when ShopBill closes.',
+              style: TextStyle(fontSize: 11.5, color: ShopBillColors.muted),
+            ),
+          ],
+        ),
       ),
     );
   }

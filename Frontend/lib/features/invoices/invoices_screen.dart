@@ -10,6 +10,7 @@ import '../../core/theme/app_theme.dart';
 import '../../platform/invoice_pdf_renderer.dart';
 import '../../platform/share_service.dart';
 import '../../state/app_providers.dart';
+import 'edit_invoice_dialog.dart';
 
 class InvoicesScreen extends ConsumerStatefulWidget {
   const InvoicesScreen({super.key, required this.env, required this.user});
@@ -25,6 +26,7 @@ class _InvoicesScreenState extends ConsumerState<InvoicesScreen> {
   List<Invoice> _invoices = [];
   List<CreditNote> _creditNotes = [];
   List<DebitNote> _debitNotes = [];
+  Set<String> _rewindableIds = {};
   bool _loading = true;
 
   @override
@@ -43,11 +45,19 @@ class _InvoicesScreenState extends ConsumerState<InvoicesScreen> {
     final invs = await widget.env.store.listInvoices(query: query);
     final cns = await widget.env.store.listCreditNotes();
     final dns = await widget.env.store.listDebitNotes();
+    final rewindable = <String>{};
+    for (final inv in invs) {
+      if (inv.invoiceSeq > 0 &&
+          await widget.env.store.canRewindInvoiceSequence(inv.id)) {
+        rewindable.add(inv.id);
+      }
+    }
     if (!mounted) return;
     setState(() {
       _invoices = invs;
       _creditNotes = cns;
       _debitNotes = dns;
+      _rewindableIds = rewindable;
       _loading = false;
     });
   }
@@ -80,50 +90,140 @@ class _InvoicesScreenState extends ConsumerState<InvoicesScreen> {
     );
   }
 
-  Future<void> _cancelInvoice(Invoice inv) async {
-    final reasonCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
+  Future<void> _editInvoice(Invoice inv) async {
+    final updated = await showEditInvoiceDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Cancel ${inv.invoiceNumber}?'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'Invoices are never deleted. This marks it cancelled, restores stock, and issues a Credit Note.',
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: reasonCtrl,
-              decoration: const InputDecoration(labelText: 'Reason'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Back'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: ShopBillColors.dangerInk,
-            ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Cancel Invoice'),
-          ),
-        ],
-      ),
+      env: widget.env,
+      actor: widget.user,
+      invoice: inv,
     );
-    if (ok == true) {
-      await widget.env.store.cancelInvoice(
+    if (updated == null || !mounted) return;
+    ref.read(dataRevisionProvider.notifier).bump();
+    await _load(_searchCtrl.text);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Updated ${updated.invoiceNumber}.')),
+    );
+  }
+
+  Future<void> _rewindCancelledInvoice(Invoice inv) async {
+    try {
+      final renamed = await widget.env.store.rewindCancelledInvoiceSequence(
         actor: widget.user,
         invoiceId: inv.id,
-        reason: reasonCtrl.text.trim().isEmpty
-            ? 'Cancelled by admin'
-            : reasonCtrl.text.trim(),
       );
       ref.read(dataRevisionProvider.notifier).bump();
       await _load(_searchCtrl.text);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Sequence rewound to #${inv.invoiceSeq} (cancelled bill renamed to $renamed).',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: ShopBillColors.dangerInk,
+          content: Text('$e'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _cancelInvoice(Invoice inv) async {
+    final canRewind = await widget.env.store.canRewindInvoiceSequence(inv.id);
+    if (!mounted) return;
+    var rewindSeq = canRewind;
+    final reasonCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModal) => AlertDialog(
+          title: Text('Cancel ${inv.invoiceNumber}?'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Marks this bill cancelled, restores stock, and issues a Credit Note.',
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: reasonCtrl,
+                decoration: const InputDecoration(labelText: 'Reason'),
+              ),
+              const SizedBox(height: 12),
+              if (canRewind)
+                CheckboxListTile(
+                  value: rewindSeq,
+                  onChanged: (v) => setModal(() => rewindSeq = v ?? false),
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: Text(
+                    'Reuse invoice #${inv.invoiceSeq} for the next new bill',
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                  subtitle: const Text(
+                    'Renames this cancelled row with -C so the sequence continues cleanly.',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                )
+              else
+                const Text(
+                  'Sequence rewind is only available on the latest bill in the series.',
+                  style: TextStyle(fontSize: 11.5, color: ShopBillColors.muted),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Back'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: ShopBillColors.dangerInk,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Cancel Invoice'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok == true) {
+      try {
+        await widget.env.store.cancelInvoice(
+          actor: widget.user,
+          invoiceId: inv.id,
+          reason: reasonCtrl.text.trim().isEmpty
+              ? 'Cancelled by admin'
+              : reasonCtrl.text.trim(),
+          rewindSequence: rewindSeq,
+        );
+        ref.read(dataRevisionProvider.notifier).bump();
+        await _load(_searchCtrl.text);
+        if (mounted && rewindSeq) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'Cancelled. Next new invoice will reuse #${inv.invoiceSeq}.',
+              ),
+            ),
+          );
+        }
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: ShopBillColors.dangerInk,
+            content: Text('$e'),
+          ),
+        );
+      }
     }
     reasonCtrl.dispose();
   }
@@ -385,11 +485,34 @@ class _InvoicesScreenState extends ConsumerState<InvoicesScreen> {
                                         ),
                                         label: Text(s.t('whatsapp')),
                                       ),
+                                      if (isAdmin && !cancelled)
+                                        OutlinedButton.icon(
+                                          onPressed: () => _editInvoice(inv),
+                                          icon: const Icon(
+                                            Icons.edit_outlined,
+                                            size: 16,
+                                          ),
+                                          label: const Text('Edit'),
+                                        ),
                                       if (!cancelled)
                                         OutlinedButton(
                                           onPressed: () =>
                                               _issueCreditNote(inv),
                                           child: Text(s.t('credit_note')),
+                                        ),
+                                      if (isAdmin &&
+                                          cancelled &&
+                                          _rewindableIds.contains(inv.id))
+                                        OutlinedButton.icon(
+                                          onPressed: () =>
+                                              _rewindCancelledInvoice(inv),
+                                          icon: const Icon(
+                                            Icons.replay,
+                                            size: 16,
+                                          ),
+                                          label: Text(
+                                            'Rewind to #${inv.invoiceSeq}',
+                                          ),
                                         ),
                                       if (isAdmin && !cancelled)
                                         OutlinedButton(

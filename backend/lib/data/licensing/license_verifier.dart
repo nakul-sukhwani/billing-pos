@@ -9,9 +9,23 @@ import 'package:cryptography/cryptography.dart';
 
 /// Embedded ShopBill Ed25519 public key (raw 32 bytes, base64).
 const String kShopBillLicensePublicKeyB64 =
-    'rnpAAiGHxQMXlwj96x/Rh7ORhWLd2kWx0bF0xXCjUkk=';
+    'rWqQvw1wuTE29/SZhzsj9gZjqBt4Cp7YkRwmps+cxrU=';
 
-/// Default Supabase project URL for licensing & optional Cloud Sync.
+/// Default Neon Cloud API URL (sync + licensing Function on branch `production`).
+const String kDefaultNeonApiUrl = String.fromEnvironment(
+  'NEON_API_URL',
+  defaultValue:
+      'https://br-super-flower-br9l3kxg-shopbill.compute.c-6.ap-southeast-1.aws.neon.tech',
+);
+
+/// Default Neon Auth base URL (Managed Better Auth on branch `production`).
+const String kDefaultNeonAuthUrl = String.fromEnvironment(
+  'NEON_AUTH_URL',
+  defaultValue:
+      'https://ep-lively-base-brn2f9yb.neonauth.c-6.ap-southeast-1.aws.neon.tech/neondb/auth',
+);
+
+/// Legacy Supabase URL retained for backwards-compatible custom deployments.
 const String kDefaultSupabaseUrl = 'https://qapfkhuxrmlqydmhlrbe.supabase.co';
 
 /// Optional build-time public/anon key passed via `--dart-define=SUPABASE_ANON_KEY=...`.

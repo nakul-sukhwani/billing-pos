@@ -1,6 +1,7 @@
 /// Abstract repository contracts so v1 SQLite can later pair with a cloud API.
 library;
 
+import '../core/product_import.dart';
 import '../core/tax_calculator.dart';
 import 'entities.dart';
 
@@ -57,6 +58,15 @@ abstract interface class ProductRepository {
     required AppUser actor,
     required Product product,
     int openingStockMilli = 0,
+  });
+  Future<ProductImportSummary> previewProductImport({
+    required ProductImportSheet sheet,
+    bool updateExisting = true,
+  });
+  Future<ProductImportResult> importProductsBatch({
+    required AppUser actor,
+    required ProductImportSheet sheet,
+    bool updateExisting = true,
   });
   Future<void> recordPurchase({
     required AppUser actor,
@@ -155,10 +165,32 @@ abstract interface class BillingRepository {
   });
   Future<List<Invoice>> listInvoices({String query = '', int limit = 100});
   Future<Invoice?> getInvoiceById(String invoiceId);
+  Future<bool> canRewindInvoiceSequence(String invoiceId);
   Future<void> cancelInvoice({
     required AppUser actor,
     required String invoiceId,
     required String reason,
+    bool rewindSequence = false,
+  });
+  Future<String> rewindCancelledInvoiceSequence({
+    required AppUser actor,
+    required String invoiceId,
+  });
+  Future<Invoice> updateInvoice({
+    required AppUser actor,
+    required String invoiceId,
+    required List<InvoiceItemEditDraft> items,
+    required SupplyType supplyType,
+    required String placeOfSupply,
+    required String invoiceDate,
+    String? customerId,
+    required String customerName,
+    String customerPhone = '',
+    String customerGstin = '',
+    DiscountType billDiscountType = DiscountType.amount,
+    int billDiscountValue = 0,
+    required int paidPaise,
+    String notes = '',
   });
   Future<CreditNote> issueCreditNote({
     required AppUser actor,

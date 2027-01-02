@@ -168,6 +168,8 @@ class Product {
     this.supplierName = '',
     required this.name,
     this.nameHi = '',
+    this.printName = '',
+    this.brand = '',
     this.barcode = '',
     this.sku = '',
     this.category = 'General',
@@ -194,6 +196,8 @@ class Product {
   final String supplierName;
   final String name;
   final String nameHi;
+  final String printName;
+  final String brand;
   final String barcode;
   final String sku;
   final String category;
@@ -321,6 +325,38 @@ class InvoiceItem {
   final int sgstPaise;
   final int igstPaise;
   final int lineTotalPaise;
+}
+
+class InvoiceItemEditDraft {
+  const InvoiceItemEditDraft({
+    this.productId,
+    required this.productName,
+    this.hsnCode = '',
+    this.unit = 'PCS',
+    this.barcode = '',
+    required this.qtyMilli,
+    this.mrpPaise = 0,
+    this.costPricePaise = 0,
+    required this.unitPricePaise,
+    this.discountType = DiscountType.amount,
+    this.discountValue = 0,
+    this.gstRateBps = 0,
+    this.taxInclusive = true,
+  });
+
+  final String? productId;
+  final String productName;
+  final String hsnCode;
+  final String unit;
+  final String barcode;
+  final int qtyMilli;
+  final int mrpPaise;
+  final int costPricePaise;
+  final int unitPricePaise;
+  final DiscountType discountType;
+  final int discountValue;
+  final int gstRateBps;
+  final bool taxInclusive;
 }
 
 class Invoice {

@@ -3,6 +3,7 @@ library;
 
 export 'core/invoice_numbering.dart';
 export 'core/money.dart';
+export 'core/product_import.dart';
 export 'core/stock_rules.dart';
 export 'core/tax_calculator.dart';
 export 'data/backup/backup_service.dart';

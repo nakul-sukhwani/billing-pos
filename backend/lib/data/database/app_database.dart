@@ -44,7 +44,7 @@ class AppDatabase extends GeneratedDatabase {
   );
 
   @override
-  int get schemaVersion => 4;
+  int get schemaVersion => 5;
 
   @override
   Iterable<TableInfo<Table, dynamic>> get allTables => const [];
@@ -130,6 +130,13 @@ class AppDatabase extends GeneratedDatabase {
           'expenses',
           'payment_ref_no',
           "TEXT DEFAULT ''",
+        );
+      }
+      if (from < 5) {
+        await _addColumnIfMissing('products', 'brand', "TEXT DEFAULT ''");
+        await _addColumnIfMissing('products', 'print_name', "TEXT DEFAULT ''");
+        await customStatement(
+          'CREATE INDEX IF NOT EXISTS idx_products_brand ON products(brand)',
         );
       }
     },

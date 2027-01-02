@@ -13,6 +13,7 @@ import '../../state/app_providers.dart';
 import '../purchases/purchase_entry_screen.dart';
 import '../suppliers/suppliers_screen.dart';
 import 'barcode_print_screen.dart';
+import 'product_import_dialog.dart';
 
 class ProductsScreen extends ConsumerStatefulWidget {
   const ProductsScreen({super.key, required this.env, required this.user});
@@ -152,6 +153,13 @@ class _ProductsScreenState extends ConsumerState<ProductsScreen> {
     PriceRoundMode roundMode = _defaultRoundMode;
     final nameCtrl = TextEditingController(text: existing?.name ?? '');
     final nameHiCtrl = TextEditingController(text: existing?.nameHi ?? '');
+    final printNameCtrl = TextEditingController(
+      text: existing?.printName ?? '',
+    );
+    final brandCtrl = TextEditingController(text: existing?.brand ?? '');
+    final categoryCtrl = TextEditingController(
+      text: existing?.category ?? 'General',
+    );
     final barcodeCtrl = TextEditingController(text: existing?.barcode ?? '');
     final hsnCtrl = TextEditingController(text: existing?.hsnCode ?? '');
     final unitCtrl = TextEditingController(text: existing?.unit ?? 'PCS');
@@ -331,6 +339,35 @@ class _ProductsScreenState extends ConsumerState<ProductsScreen> {
                     controller: nameCtrl,
                     decoration: const InputDecoration(
                       labelText: 'Product Name *',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: printNameCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Print Name (optional)',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: brandCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Brand (optional)',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: categoryCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Group / Category (e.g. SAREES, SUITPC)',
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -546,6 +583,11 @@ class _ProductsScreenState extends ConsumerState<ProductsScreen> {
             supplierId: selectedSupplierId,
             name: nameCtrl.text.trim(),
             nameHi: nameHiCtrl.text.trim(),
+            printName: printNameCtrl.text.trim(),
+            brand: brandCtrl.text.trim(),
+            category: categoryCtrl.text.trim().isEmpty
+                ? 'General'
+                : categoryCtrl.text.trim(),
             barcode: barcodeCtrl.text.trim(),
             size: sizeCtrl.text.trim(),
             hsnCode: hsnCtrl.text.trim(),
@@ -577,6 +619,9 @@ class _ProductsScreenState extends ConsumerState<ProductsScreen> {
     for (final c in [
       nameCtrl,
       nameHiCtrl,
+      printNameCtrl,
+      brandCtrl,
+      categoryCtrl,
       barcodeCtrl,
       hsnCtrl,
       unitCtrl,
@@ -600,6 +645,33 @@ class _ProductsScreenState extends ConsumerState<ProductsScreen> {
           env: widget.env,
           shopName: shop.name,
           initialProduct: initialProduct,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _importExcel() async {
+    final result = await pickAndImportProducts(
+      context: context,
+      env: widget.env,
+      actor: widget.user,
+    );
+    if (result == null || !mounted) return;
+    ref.read(dataRevisionProvider.notifier).bump();
+    await _load(_searchCtrl.text);
+    if (!mounted) return;
+    final parts = <String>[
+      if (result.createdCount > 0) '${result.createdCount} added',
+      if (result.updatedCount > 0) '${result.updatedCount} updated',
+      if (result.skippedCount > 0) '${result.skippedCount} skipped',
+      if (result.errorCount > 0) '${result.errorCount} with errors skipped',
+    ];
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          parts.isEmpty
+              ? 'No products changed.'
+              : 'Import complete: ${parts.join(', ')}.',
         ),
       ),
     );
@@ -679,7 +751,7 @@ class _ProductsScreenState extends ConsumerState<ProductsScreen> {
                   controller: _searchCtrl,
                   onChanged: _load,
                   decoration: const InputDecoration(
-                    hintText: 'Search name, group, HSN, size, barcode...',
+                    hintText: 'Search name, brand, group, HSN, barcode...',
                     prefixIcon: Icon(Icons.search),
                   ),
                 ),
@@ -690,6 +762,11 @@ class _ProductsScreenState extends ConsumerState<ProductsScreen> {
                 label: const Text('Print Labels (65-up)'),
               ),
               if (isAdmin) ...[
+                OutlinedButton.icon(
+                  onPressed: _importExcel,
+                  icon: const Icon(Icons.upload_file, size: 18),
+                  label: const Text('Import Excel / CSV'),
+                ),
                 OutlinedButton(
                   onPressed: _recordPurchase,
                   child: Text(s.t('purchase_entry')),
@@ -740,7 +817,9 @@ class _ProductsScreenState extends ConsumerState<ProductsScreen> {
                                 ),
                               ),
                             ),
-                            if (p.groupName.isNotEmpty)
+                            if (p.groupName.isNotEmpty ||
+                                (p.category.isNotEmpty &&
+                                    p.category != 'General'))
                               Container(
                                 margin: const EdgeInsets.only(right: 6),
                                 padding: const EdgeInsets.symmetric(
@@ -753,7 +832,9 @@ class _ProductsScreenState extends ConsumerState<ProductsScreen> {
                                   borderRadius: BorderRadius.circular(4),
                                 ),
                                 child: Text(
-                                  p.groupName,
+                                  p.groupName.isNotEmpty
+                                      ? p.groupName
+                                      : p.category,
                                   style: const TextStyle(
                                     color: ShopBillColors.sidebar,
                                     fontSize: 10,
@@ -783,7 +864,9 @@ class _ProductsScreenState extends ConsumerState<ProductsScreen> {
                           ],
                         ),
                         subtitle: Text(
-                          '${p.barcode} · HSN ${p.hsnCode} · GST ${(p.gstRateBps / 100).toStringAsFixed(0)}% · '
+                          '${p.barcode} · '
+                          '${p.brand.isNotEmpty ? '${p.brand} · ' : ''}'
+                          'HSN ${p.hsnCode} · GST ${(p.gstRateBps / 100).toStringAsFixed(0)}% · '
                           '${p.supplierName.isNotEmpty ? '${p.supplierName} · ' : ''}'
                           'Cost ${formatRupees(p.costPricePaise)} · Margin ${(margin / 100).toStringAsFixed(1)}% · '
                           'Stock ${formatQtyMilli(p.stockMilli)} ${p.unit}',

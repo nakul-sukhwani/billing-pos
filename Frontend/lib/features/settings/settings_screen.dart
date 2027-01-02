@@ -1315,7 +1315,9 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
     final session = await _keyStore.readSupabaseSession();
     if (!mounted) return;
     setState(() {
-      _urlCtrl.text = url;
+      _urlCtrl.text = (url.isNotEmpty && url.contains('.neon.tech'))
+          ? url
+          : kDefaultNeonApiUrl;
       _anonKeyCtrl.text = anon;
       _emailCtrl.text = email;
       _lastSyncedAt = last;
@@ -1348,11 +1350,19 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
   Future<void> _connect({required bool isSignUp}) async {
     if (!await _ensureCloudSyncAllowed()) return;
     final url = _urlCtrl.text.trim();
-    final anon = _anonKeyCtrl.text.trim();
+    final isNeon = url.contains('.neon.tech');
+    final anon = isNeon ? '' : _anonKeyCtrl.text.trim();
     final email = _emailCtrl.text.trim();
     final pwd = _passwordCtrl.text;
-    if (url.isEmpty || anon.isEmpty || email.isEmpty || pwd.isEmpty) {
-      _setStatus('Fill Project URL, Anon Key, Email, and Password.');
+    if (url.isEmpty ||
+        (!isNeon && anon.isEmpty) ||
+        email.isEmpty ||
+        pwd.isEmpty) {
+      _setStatus(
+        isNeon
+            ? 'Fill Cloud API URL, Email, and Password.'
+            : 'Fill Project URL, Anon Key, Email, and Password.',
+      );
       return;
     }
     setState(() => _busy = true);
@@ -1366,7 +1376,9 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
         localShopId: widget.shopId,
       );
       await widget.env.store.setSetting('supabase_url', url);
-      await widget.env.store.setSetting('supabase_anon_key', anon);
+      if (!isNeon) {
+        await widget.env.store.setSetting('supabase_anon_key', anon);
+      }
       await widget.env.store.setSetting('supabase_email', session.email);
       await widget.env.store.setSetting('sync_shop_id', shopId);
       await _keyStore.saveSupabaseSession(session);
@@ -1376,7 +1388,9 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
         _linkedShopId = shopId;
         _passwordCtrl.clear();
       });
-      _setStatus('Connected to Supabase as ${session.email}.');
+      _setStatus(
+        'Connected to ${isNeon ? 'Neon Cloud' : 'Supabase'} as ${session.email}.',
+      );
     } catch (e) {
       _setStatus('Cloud connect failed: $e');
     } finally {
@@ -1388,10 +1402,11 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
   Future<void> _syncNow() async {
     if (!await _ensureCloudSyncAllowed()) return;
     final url = _urlCtrl.text.trim();
-    final anon = _anonKeyCtrl.text.trim();
+    final isNeon = url.contains('.neon.tech');
+    final anon = isNeon ? '' : _anonKeyCtrl.text.trim();
     var session = _session;
-    if (session == null || url.isEmpty || anon.isEmpty) {
-      _setStatus('Sign in to Supabase first.');
+    if (session == null || url.isEmpty || (!isNeon && anon.isEmpty)) {
+      _setStatus('Sign in to Cloud Sync first.');
       return;
     }
     setState(() => _busy = true);
@@ -1508,7 +1523,7 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
     if (ok == true) {
       setState(() => _busy = true);
       final url = _urlCtrl.text.trim().isEmpty
-          ? kDefaultSupabaseUrl
+          ? kDefaultNeonApiUrl
           : _urlCtrl.text.trim();
       final svc = LicenseService(
         projectUrl: url,
@@ -1643,9 +1658,8 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
             border: Border.all(color: ShopBillColors.ledgerBorder),
           ),
           child: const Text(
-            'Optional Desktop <-> Android sync using your free Supabase project.\n'
-            'Local encrypted SQLite is always primary — billing works 100% offline. '
-            'Run database/supabase_sync_schema.sql in Supabase SQL Editor once before connecting.',
+            'Optional Desktop <-> Android sync using Neon Lakebase Postgres (shared DB with strict shop_id isolation).\n'
+            'Local encrypted SQLite is always primary — billing works 100% offline.',
             style: TextStyle(fontSize: 13, color: ShopBillColors.ink),
           ),
         ),
@@ -1699,18 +1713,21 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
         else ...[
           TextField(
             controller: _urlCtrl,
+            onChanged: (_) => setState(() {}),
             decoration: const InputDecoration(
-              labelText: 'Supabase Project URL',
-              hintText: 'https://xxxx.supabase.co',
+              labelText: 'Cloud API URL (Neon Function)',
+              hintText: kDefaultNeonApiUrl,
             ),
           ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _anonKeyCtrl,
-            decoration: const InputDecoration(
-              labelText: 'Supabase Anon Public Key',
+          if (!_urlCtrl.text.trim().contains('.neon.tech')) ...[
+            const SizedBox(height: 10),
+            TextField(
+              controller: _anonKeyCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Supabase Anon Public Key (legacy only)',
+              ),
             ),
-          ),
+          ],
           const SizedBox(height: 10),
           TextField(
             controller: _emailCtrl,

@@ -9,6 +9,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../core/invoice_numbering.dart';
 import '../../core/money.dart';
+import '../../core/product_import.dart';
 import '../../core/stock_rules.dart';
 import '../../core/tax_calculator.dart';
 import '../../domain/entities.dart';
@@ -832,6 +833,8 @@ class ShopBillStore
     supplierName: r.readNullable<String>('supplier_name') ?? '',
     name: r.read<String>('name'),
     nameHi: r.read<String>('name_hi'),
+    printName: r.readNullable<String>('print_name') ?? '',
+    brand: r.readNullable<String>('brand') ?? '',
     barcode: r.readNullable<String>('barcode') ?? '',
     sku: r.read<String>('sku'),
     category: r.read<String>('category'),
@@ -871,9 +874,12 @@ WHERE p.deleted_at IS NULL
     final like = '%$trimmed%';
     final rows = await db
         .customSelect(
-          "$_productSelectSql AND (p.name LIKE ? OR p.name_hi LIKE ? OR p.barcode LIKE ? OR p.hsn_code LIKE ? OR p.size LIKE ? OR COALESCE(pg.group_name, '') LIKE ? OR COALESCE(s.name, '') LIKE ?) "
+          "$_productSelectSql AND (p.name LIKE ? OR p.name_hi LIKE ? OR COALESCE(p.print_name, '') LIKE ? OR COALESCE(p.brand, '') LIKE ? OR p.category LIKE ? OR p.barcode LIKE ? OR p.hsn_code LIKE ? OR p.size LIKE ? OR COALESCE(pg.group_name, '') LIKE ? OR COALESCE(s.name, '') LIKE ?) "
           'GROUP BY p.id ORDER BY p.name ASC',
           variables: [
+            Variable.withString(like),
+            Variable.withString(like),
+            Variable.withString(like),
             Variable.withString(like),
             Variable.withString(like),
             Variable.withString(like),
@@ -928,10 +934,10 @@ WHERE p.deleted_at IS NULL
 
       if (product.id.isEmpty) {
         await db.customStatement(
-          'INSERT INTO products (id, shop_id, group_id, supplier_id, name, name_hi, barcode, sku, category, '
+          'INSERT INTO products (id, shop_id, group_id, supplier_id, name, name_hi, print_name, brand, barcode, sku, category, '
           'unit, size, hsn_code, gst_rate_bps, mrp_paise, cost_price_paise, selling_price_paise, margin_bps, '
           'tax_inclusive, low_stock_threshold, image_path, is_active, created_at, updated_at, device_id) '
-          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)',
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)',
           [
             id,
             actor.shopId,
@@ -939,6 +945,8 @@ WHERE p.deleted_at IS NULL
             supplierIdVal,
             product.name.trim(),
             product.nameHi.trim(),
+            product.printName.trim(),
+            product.brand.trim(),
             barcodeVal,
             product.sku.trim(),
             product.category.trim(),
@@ -983,7 +991,7 @@ WHERE p.deleted_at IS NULL
         }
       } else {
         await db.customStatement(
-          'UPDATE products SET group_id = ?, supplier_id = ?, name = ?, name_hi = ?, barcode = ?, sku = ?, category = ?, '
+          'UPDATE products SET group_id = ?, supplier_id = ?, name = ?, name_hi = ?, print_name = ?, brand = ?, barcode = ?, sku = ?, category = ?, '
           'unit = ?, size = ?, hsn_code = ?, gst_rate_bps = ?, mrp_paise = ?, cost_price_paise = ?, '
           'selling_price_paise = ?, margin_bps = ?, tax_inclusive = ?, low_stock_threshold = ?, image_path = ?, '
           'updated_at = ? WHERE id = ?',
@@ -992,6 +1000,8 @@ WHERE p.deleted_at IS NULL
             supplierIdVal,
             product.name.trim(),
             product.nameHi.trim(),
+            product.printName.trim(),
+            product.brand.trim(),
             barcodeVal,
             product.sku.trim(),
             product.category.trim(),
@@ -1028,6 +1038,299 @@ WHERE p.deleted_at IS NULL
         )
         .getSingle();
     return _mapProduct(rows);
+  }
+
+  /// Classifies parsed Excel/CSV rows against active products without writing.
+  /// Matches existing rows by: barcode -> SKU/item code -> case-insensitive name.
+  @override
+  Future<ProductImportSummary> previewProductImport({
+    required ProductImportSheet sheet,
+    bool updateExisting = true,
+  }) async {
+    final existingRows = await db
+        .customSelect(
+          'SELECT id, barcode, sku, name FROM products WHERE deleted_at IS NULL',
+        )
+        .get();
+    final byBarcode = <String, String>{};
+    final bySku = <String, String>{};
+    final skuAmbiguous = <String>{};
+    final byName = <String, String>{};
+    for (final r in existingRows) {
+      final id = r.read<String>('id');
+      final bc = (r.readNullable<String>('barcode') ?? '').trim();
+      final sku = r.read<String>('sku').trim().toLowerCase();
+      final name = r.read<String>('name').trim().toLowerCase();
+      if (bc.isNotEmpty) byBarcode[bc] = id;
+      if (sku.isNotEmpty) {
+        if (bySku.containsKey(sku)) {
+          skuAmbiguous.add(sku);
+        } else {
+          bySku[sku] = id;
+        }
+      }
+      if (name.isNotEmpty) byName.putIfAbsent(name, () => id);
+    }
+
+    final items = <ProductImportPreviewItem>[];
+    for (final row in sheet.rows) {
+      if (!row.isValid) {
+        items.add(
+          ProductImportPreviewItem(
+            row: row,
+            status: ProductImportStatus.error,
+            reason: row.error,
+          ),
+        );
+        continue;
+      }
+      String? matchId;
+      String matchBy = '';
+      if (row.barcode.isNotEmpty && byBarcode.containsKey(row.barcode)) {
+        matchId = byBarcode[row.barcode];
+        matchBy = 'Matched barcode';
+      } else if (row.sku.isNotEmpty) {
+        final key = row.sku.toLowerCase();
+        if (!skuAmbiguous.contains(key) && bySku.containsKey(key)) {
+          matchId = bySku[key];
+          matchBy = 'Matched item code';
+        }
+      }
+      if (matchId == null) {
+        final nameKey = row.name.toLowerCase();
+        if (byName.containsKey(nameKey)) {
+          matchId = byName[nameKey];
+          matchBy = 'Matched product name';
+        }
+      }
+      if (matchId != null) {
+        items.add(
+          ProductImportPreviewItem(
+            row: row,
+            status: updateExisting
+                ? ProductImportStatus.update
+                : ProductImportStatus.skip,
+            existingProductId: matchId,
+            reason: updateExisting
+                ? '$matchBy — details will update (stock unchanged)'
+                : '$matchBy — skipped',
+          ),
+        );
+      } else {
+        items.add(
+          ProductImportPreviewItem(
+            row: row,
+            status: ProductImportStatus.create,
+          ),
+        );
+      }
+    }
+
+    return ProductImportSummary(
+      fileName: sheet.fileName,
+      sheetName: sheet.sheetName,
+      items: items,
+    );
+  }
+
+  /// Atomically imports valid rows in one SQLite transaction.
+  /// Opening stock is inserted ONLY for brand-new products so re-imports never double-count.
+  @override
+  Future<ProductImportResult> importProductsBatch({
+    required AppUser actor,
+    required ProductImportSheet sheet,
+    bool updateExisting = true,
+  }) async {
+    _requireAdmin(actor);
+    final summary = await previewProductImport(
+      sheet: sheet,
+      updateExisting: updateExisting,
+    );
+
+    final groupRows = await db
+        .customSelect(
+          'SELECT id, hsn_code FROM product_groups '
+          'WHERE shop_id = ? AND deleted_at IS NULL',
+          variables: [Variable.withString(actor.shopId)],
+        )
+        .get();
+    final groupByHsn = <String, String>{
+      for (final r in groupRows)
+        r.read<String>('hsn_code').trim().toUpperCase(): r.read<String>('id'),
+    };
+
+    // Preload all existing barcodes once so auto-barcode assignment is O(1) in memory.
+    final bcRows = await db
+        .customSelect('SELECT barcode FROM products WHERE barcode IS NOT NULL')
+        .get();
+    final usedBarcodes = <String>{
+      for (final r in bcRows) (r.readNullable<String>('barcode') ?? '').trim(),
+    };
+    final prefixCounters = <String, int>{};
+
+    String nextAutoBarcode(String hsnCode) {
+      final raw = hsnCode.trim().toUpperCase().replaceAll(
+        RegExp(r'[^A-Z0-9]'),
+        '',
+      );
+      final prefix = raw.isEmpty ? 'SB' : raw;
+      var seq = prefixCounters[prefix];
+      if (seq == null) {
+        var maxSeq = 0;
+        for (final code in usedBarcodes) {
+          if (!code.startsWith(prefix)) continue;
+          final tail = code.substring(prefix.length).replaceAll('-', '');
+          final n = int.tryParse(tail);
+          if (n != null && n > maxSeq) maxSeq = n;
+        }
+        seq = maxSeq;
+      }
+      String candidate;
+      do {
+        seq = seq! + 1;
+        candidate = '$prefix${seq.toString().padLeft(3, '0')}';
+      } while (!usedBarcodes.add(candidate));
+      prefixCounters[prefix] = seq;
+      return candidate;
+    }
+
+    // Reserve explicit barcodes from new rows first so auto-generated codes never collide.
+    for (final item in summary.items) {
+      if (item.status == ProductImportStatus.create &&
+          item.row.barcode.isNotEmpty) {
+        usedBarcodes.add(item.row.barcode);
+      }
+    }
+
+    final now = _nowIso();
+    var created = 0;
+    var updated = 0;
+    var skipped = 0;
+    var errors = 0;
+
+    await db.transaction(() async {
+      for (final item in summary.items) {
+        final row = item.row;
+        if (item.status == ProductImportStatus.error) {
+          errors++;
+          continue;
+        }
+        if (item.status == ProductImportStatus.skip) {
+          skipped++;
+          continue;
+        }
+        final groupId = row.hsnCode.isNotEmpty ? groupByHsn[row.hsnCode] : null;
+        final marginBps = marginBpsOnCost(
+          row.costPricePaise,
+          row.sellingPricePaise,
+        );
+        if (item.status == ProductImportStatus.update &&
+            item.existingProductId != null) {
+          await db.customStatement(
+            'UPDATE products SET '
+            'group_id = COALESCE(group_id, ?), '
+            'name = ?, print_name = ?, brand = ?, '
+            "sku = CASE WHEN ? != '' THEN ? ELSE sku END, "
+            'category = ?, unit = ?, hsn_code = ?, gst_rate_bps = ?, '
+            'mrp_paise = ?, cost_price_paise = ?, selling_price_paise = ?, '
+            'margin_bps = ?, low_stock_threshold = ?, updated_at = ? '
+            'WHERE id = ?',
+            [
+              groupId,
+              row.name,
+              row.printName,
+              row.brand,
+              row.sku,
+              row.sku,
+              row.group,
+              row.unit,
+              row.hsnCode,
+              row.gstRateBps,
+              row.mrpPaise,
+              row.costPricePaise,
+              row.sellingPricePaise,
+              marginBps,
+              row.lowStockThreshold,
+              now,
+              item.existingProductId,
+            ],
+          );
+          updated++;
+        } else {
+          final id = _uuid.v4();
+          final barcodeVal = row.barcode.isNotEmpty
+              ? row.barcode
+              : nextAutoBarcode(row.hsnCode);
+          await db.customStatement(
+            'INSERT INTO products (id, shop_id, group_id, supplier_id, name, name_hi, print_name, brand, barcode, sku, category, '
+            'unit, size, hsn_code, gst_rate_bps, mrp_paise, cost_price_paise, selling_price_paise, margin_bps, '
+            'tax_inclusive, low_stock_threshold, image_path, is_active, created_at, updated_at, device_id) '
+            'VALUES (?, ?, ?, NULL, ?, \'\', ?, ?, ?, ?, ?, ?, \'\', ?, ?, ?, ?, ?, ?, ?, ?, \'\', 1, ?, ?, ?)',
+            [
+              id,
+              actor.shopId,
+              groupId,
+              row.name,
+              row.printName,
+              row.brand,
+              barcodeVal,
+              row.sku,
+              row.group,
+              row.unit,
+              row.hsnCode,
+              row.gstRateBps,
+              row.mrpPaise,
+              row.costPricePaise,
+              row.sellingPricePaise,
+              marginBps,
+              row.taxInclusive ? 1 : 0,
+              row.lowStockThreshold,
+              now,
+              now,
+              deviceId,
+            ],
+          );
+          if (row.openingQtyMilli > 0) {
+            await db.customStatement(
+              'INSERT INTO stock_movements (id, shop_id, product_id, movement_type, '
+              'qty_delta_milli, unit_cost_paise, ref_type, ref_id, note, created_by, '
+              'created_at, updated_at, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+              'ON CONFLICT(id) DO NOTHING',
+              [
+                'opening-$id',
+                actor.shopId,
+                id,
+                'opening',
+                row.openingQtyMilli,
+                row.costPricePaise,
+                'product',
+                id,
+                'Opening stock (Excel import)',
+                actor.id,
+                now,
+                now,
+                deviceId,
+              ],
+            );
+          }
+          created++;
+        }
+      }
+      await _audit(
+        shopId: actor.shopId,
+        actor: actor,
+        action: 'bulk_import_products',
+        entityType: 'product',
+        summary: 'Imported $created new, $updated updated, $skipped skipped',
+      );
+    });
+
+    return ProductImportResult(
+      createdCount: created,
+      updatedCount: updated,
+      skippedCount: skipped,
+      errorCount: errors,
+    );
   }
 
   @override
@@ -1991,11 +2294,136 @@ WHERE c.deleted_at IS NULL
     return _mapInvoiceHeader(rows.first, items);
   }
 
+  /// Generates a unique `<= 16`-char cancelled invoice number (e.g. `PC-2627-00003-C`)
+  /// so rewinding the sequence never collides with `UNIQUE(invoice_number)`.
+  Future<String> _allocateCancelledInvoiceNumber(String original) async {
+    final rows = await db
+        .customSelect('SELECT invoice_number FROM invoices')
+        .get();
+    final taken = rows.map((r) => r.read<String>('invoice_number')).toSet();
+    for (var n = 1; n <= 999; n++) {
+      final suffix = n == 1 ? '-C' : '-C$n';
+      final maxBase = 16 - suffix.length;
+      final base = original.length > maxBase
+          ? original.substring(0, maxBase)
+          : original;
+      final candidate = '$base$suffix';
+      if (!taken.contains(candidate)) return candidate;
+    }
+    throw StateError('Could not allocate a unique cancelled invoice number.');
+  }
+
+  /// True if [invoiceId] is the highest sequence number in its series & FY,
+  /// meaning its sequence can be rewound safely when cancelled.
+  @override
+  Future<bool> canRewindInvoiceSequence(String invoiceId) async {
+    final inv = await getInvoiceById(invoiceId);
+    if (inv == null || inv.invoiceSeq <= 0) return false;
+    final docKey = inv.docMode == DocMode.billOfSupply
+        ? 'bill_of_supply'
+        : 'tax_invoice';
+    final seqRows = await db
+        .customSelect(
+          'SELECT next_seq FROM document_sequences '
+          'WHERE shop_id = ? AND doc_key = ? LIMIT 1',
+          variables: [
+            Variable.withString(inv.shopId),
+            Variable.withString(docKey),
+          ],
+        )
+        .get();
+    if (seqRows.isEmpty) return false;
+    final nextSeq = seqRows.first.read<int>('next_seq');
+    if (nextSeq != inv.invoiceSeq + 1) return false;
+    final higher = await db
+        .customSelect(
+          'SELECT COUNT(*) AS cnt FROM invoices '
+          'WHERE financial_year = ? AND invoice_seq > ? AND id != ? AND deleted_at IS NULL',
+          variables: [
+            Variable.withString(inv.financialYear),
+            Variable.withInt(inv.invoiceSeq),
+            Variable.withString(inv.id),
+          ],
+        )
+        .getSingle();
+    return higher.read<int>('cnt') == 0;
+  }
+
+  Future<String> _rewindSequenceForCancelledRow({
+    required AppUser actor,
+    required Invoice inv,
+    required String baseReason,
+    required String now,
+  }) async {
+    if (inv.invoiceSeq <= 0) {
+      throw StateError('Custom-numbered invoices cannot rewind the sequence.');
+    }
+    final canRewind = await canRewindInvoiceSequence(inv.id);
+    if (!canRewind) {
+      throw StateError(
+        'Only the latest invoice in the sequence can rewind the next number.',
+      );
+    }
+    final docKey = inv.docMode == DocMode.billOfSupply
+        ? 'bill_of_supply'
+        : 'tax_invoice';
+    final cancelledNo = await _allocateCancelledInvoiceNumber(
+      inv.invoiceNumber,
+    );
+    final updatedReason = baseReason.contains('was ${inv.invoiceNumber}')
+        ? baseReason
+        : 'Cancelled (was ${inv.invoiceNumber})${baseReason.isEmpty ? '' : ': $baseReason'}';
+    await db.customStatement(
+      'UPDATE invoices SET invoice_number = ?, invoice_seq = 0, cancel_reason = ?, updated_at = ? '
+      'WHERE id = ?',
+      [cancelledNo, updatedReason, now, inv.id],
+    );
+    await db.customStatement(
+      'UPDATE document_sequences SET next_seq = ?, updated_at = ? '
+      'WHERE shop_id = ? AND doc_key = ?',
+      [inv.invoiceSeq, now, inv.shopId, docKey],
+    );
+    return cancelledNo;
+  }
+
+  @override
+  Future<String> rewindCancelledInvoiceSequence({
+    required AppUser actor,
+    required String invoiceId,
+  }) async {
+    _requireAdmin(actor);
+    final inv = await getInvoiceById(invoiceId);
+    if (inv == null) throw StateError('Invoice not found.');
+    if (inv.status != InvoiceStatus.cancelled) {
+      throw StateError('Cancel the invoice before rewinding its sequence.');
+    }
+    final now = _nowIso();
+    late String cancelledNo;
+    await db.transaction(() async {
+      cancelledNo = await _rewindSequenceForCancelledRow(
+        actor: actor,
+        inv: inv,
+        baseReason: inv.cancelReason,
+        now: now,
+      );
+      await _audit(
+        shopId: inv.shopId,
+        actor: actor,
+        action: 'rewind_invoice_sequence',
+        entityType: 'invoice',
+        entityId: inv.id,
+        summary: 'Rewound sequence to #${inv.invoiceSeq} ($cancelledNo)',
+      );
+    });
+    return cancelledNo;
+  }
+
   @override
   Future<void> cancelInvoice({
     required AppUser actor,
     required String invoiceId,
     required String reason,
+    bool rewindSequence = false,
   }) async {
     _requireAdmin(actor);
     _requireSeriesRegistered();
@@ -2011,6 +2439,14 @@ WHERE c.deleted_at IS NULL
         'WHERE id = ?',
         [reason.trim(), now, invoiceId],
       );
+      if (rewindSequence) {
+        await _rewindSequenceForCancelledRow(
+          actor: actor,
+          inv: inv,
+          baseReason: reason.trim(),
+          now: now,
+        );
+      }
       for (final item in inv.items) {
         if (item.productId == null) continue;
         await db.customStatement(
@@ -2074,9 +2510,253 @@ WHERE c.deleted_at IS NULL
         action: 'cancel_invoice',
         entityType: 'invoice',
         entityId: inv.id,
-        summary: 'Cancelled ${inv.invoiceNumber} via $cnNo',
+        summary: rewindSequence
+            ? 'Cancelled ${inv.invoiceNumber} via $cnNo (seq rewound to #${inv.invoiceSeq})'
+            : 'Cancelled ${inv.invoiceNumber} via $cnNo',
       );
     });
+  }
+
+  /// Edits a saved non-cancelled invoice atomically (Admin only).
+  /// Recomputes GST totals in integer paise, reverses old stock movements and
+  /// posts fresh sale movements so stock stays append-only and accurate.
+  @override
+  Future<Invoice> updateInvoice({
+    required AppUser actor,
+    required String invoiceId,
+    required List<InvoiceItemEditDraft> items,
+    required SupplyType supplyType,
+    required String placeOfSupply,
+    required String invoiceDate,
+    String? customerId,
+    required String customerName,
+    String customerPhone = '',
+    String customerGstin = '',
+    DiscountType billDiscountType = DiscountType.amount,
+    int billDiscountValue = 0,
+    required int paidPaise,
+    String notes = '',
+  }) async {
+    _requireAdmin(actor);
+    if (items.isEmpty) {
+      throw ArgumentError('Invoice must have at least one item.');
+    }
+    final existing = await getInvoiceById(invoiceId);
+    if (existing == null) throw StateError('Invoice not found.');
+    if (existing.status == InvoiceStatus.cancelled) {
+      throw StateError('Cancelled invoices cannot be edited.');
+    }
+    final cleanDate = invoiceDate.trim();
+    if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(cleanDate)) {
+      throw ArgumentError('Invoice date must be YYYY-MM-DD.');
+    }
+    final bill = calculateBill(
+      items: items
+          .map(
+            (i) => LineInput(
+              unitPricePaise: i.unitPricePaise,
+              qtyMilli: i.qtyMilli,
+              gstRateBps: i.gstRateBps,
+              taxInclusive: i.taxInclusive,
+              discountType: i.discountType,
+              discountValue: i.discountValue,
+            ),
+          )
+          .toList(),
+      supplyType: supplyType,
+      docMode: existing.docMode,
+      billDiscountType: billDiscountType,
+      billDiscountValue: billDiscountValue,
+    );
+    final clampedPaid = paidPaise.clamp(0, bill.grandTotalPaise);
+    final due = bill.grandTotalPaise - clampedPaid;
+    final paymentStatus = due == 0
+        ? 'paid'
+        : clampedPaid > 0
+        ? 'partial'
+        : 'unpaid';
+    final now = _nowIso();
+
+    await db.transaction(() async {
+      // 1. Reverse previous stock movements (append-only).
+      for (final old in existing.items) {
+        if (old.productId == null || old.productId!.isEmpty) continue;
+        await db.customStatement(
+          'INSERT INTO stock_movements (id, shop_id, product_id, movement_type, '
+          'qty_delta_milli, unit_cost_paise, ref_type, ref_id, note, created_by, '
+          'created_at, updated_at, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [
+            _uuid.v4(),
+            existing.shopId,
+            old.productId,
+            'adjustment',
+            old.qtyMilli,
+            old.costPricePaise,
+            'invoice',
+            existing.id,
+            'Edit reversal ${existing.invoiceNumber}',
+            actor.id,
+            now,
+            now,
+            deviceId,
+          ],
+        );
+      }
+
+      // 2. Soft-delete previous line items & insert updated lines + sale stock movements.
+      await db.customStatement(
+        'UPDATE invoice_items SET deleted_at = ?, updated_at = ? '
+        'WHERE invoice_id = ? AND deleted_at IS NULL',
+        [now, now, existing.id],
+      );
+      for (var i = 0; i < items.length; i++) {
+        final draft = items[i];
+        final res = bill.lines[i];
+        final itemId = _uuid.v4();
+        final pid = (draft.productId == null || draft.productId!.isEmpty)
+            ? null
+            : draft.productId;
+        await db.customStatement(
+          'INSERT INTO invoice_items (id, invoice_id, product_id, product_name_snapshot, '
+          'hsn_snapshot, unit_snapshot, barcode_snapshot, qty_milli, mrp_paise, '
+          'cost_price_paise, unit_price_paise, discount_type, discount_value, discount_paise, '
+          'taxable_paise, gst_rate_bps, cgst_paise, sgst_paise, igst_paise, line_total_paise, '
+          'created_at, updated_at, device_id) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [
+            itemId,
+            existing.id,
+            pid,
+            draft.productName.trim(),
+            draft.hsnCode.trim(),
+            draft.unit.trim().isEmpty ? 'PCS' : draft.unit.trim().toUpperCase(),
+            draft.barcode.trim(),
+            draft.qtyMilli,
+            draft.mrpPaise,
+            draft.costPricePaise,
+            draft.unitPricePaise,
+            draft.discountType.name,
+            draft.discountValue,
+            res.itemDiscountPaise,
+            res.taxablePaise,
+            existing.docMode == DocMode.billOfSupply ? 0 : draft.gstRateBps,
+            res.cgstPaise,
+            res.sgstPaise,
+            res.igstPaise,
+            res.lineTotalPaise,
+            now,
+            now,
+            deviceId,
+          ],
+        );
+        if (pid != null) {
+          await db.customStatement(
+            'INSERT INTO stock_movements (id, shop_id, product_id, movement_type, '
+            'qty_delta_milli, unit_cost_paise, ref_type, ref_id, note, created_by, '
+            'created_at, updated_at, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              _uuid.v4(),
+              existing.shopId,
+              pid,
+              'sale',
+              -draft.qtyMilli,
+              draft.costPricePaise,
+              'invoice',
+              existing.id,
+              'Edited ${existing.invoiceNumber}',
+              actor.id,
+              now,
+              now,
+              deviceId,
+            ],
+          );
+        }
+      }
+
+      // 3. Update invoice header & reconcile primary payment delta if needed.
+      final cleanCustName = customerName.trim().isEmpty
+          ? 'Walk-in Customer'
+          : customerName.trim();
+      await db.customStatement(
+        'UPDATE invoices SET supply_type = ?, place_of_supply = ?, invoice_date = ?, '
+        'customer_id = ?, customer_name_snapshot = ?, customer_phone_snapshot = ?, '
+        'customer_gstin_snapshot = ?, subtotal_paise = ?, item_discount_paise = ?, '
+        'bill_discount_type = ?, bill_discount_value = ?, bill_discount_paise = ?, '
+        'taxable_total_paise = ?, cgst_paise = ?, sgst_paise = ?, igst_paise = ?, '
+        'round_off_paise = ?, grand_total_paise = ?, paid_paise = ?, due_paise = ?, '
+        'payment_status = ?, notes = ?, updated_at = ? WHERE id = ?',
+        [
+          supplyType.name,
+          placeOfSupply.trim().isEmpty
+              ? existing.placeOfSupply
+              : placeOfSupply.trim(),
+          cleanDate,
+          (customerId == null || customerId.isEmpty) ? null : customerId,
+          cleanCustName,
+          customerPhone.trim(),
+          customerGstin.trim().toUpperCase(),
+          bill.subtotalPaise,
+          bill.itemDiscountPaise,
+          billDiscountType.name,
+          billDiscountValue,
+          bill.billDiscountPaise,
+          bill.taxableTotalPaise,
+          bill.cgstPaise,
+          bill.sgstPaise,
+          bill.igstPaise,
+          bill.roundOffPaise,
+          bill.grandTotalPaise,
+          clampedPaid,
+          due,
+          paymentStatus,
+          notes.trim(),
+          now,
+          existing.id,
+        ],
+      );
+
+      if (clampedPaid != existing.paidPaise) {
+        await db.customStatement(
+          'UPDATE payments SET deleted_at = ?, updated_at = ? '
+          'WHERE invoice_id = ? AND deleted_at IS NULL',
+          [now, now, existing.id],
+        );
+        if (clampedPaid > 0) {
+          await db.customStatement(
+            'INSERT INTO payments (id, shop_id, invoice_id, customer_id, payment_date, '
+            'method, amount_paise, reference_no, notes, created_by, created_at, updated_at, device_id) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              _uuid.v4(),
+              existing.shopId,
+              existing.id,
+              (customerId == null || customerId.isEmpty) ? null : customerId,
+              cleanDate,
+              'cash',
+              clampedPaid,
+              '',
+              'Updated via Edit Invoice ${existing.invoiceNumber}',
+              actor.id,
+              now,
+              now,
+              deviceId,
+            ],
+          );
+        }
+      }
+
+      // Never log customer name, phone, or GSTIN in audit_log.
+      await _audit(
+        shopId: existing.shopId,
+        actor: actor,
+        action: 'edit_invoice',
+        entityType: 'invoice',
+        entityId: existing.id,
+        summary: 'Edited ${existing.invoiceNumber} (${items.length} items)',
+      );
+    });
+
+    return (await getInvoiceById(existing.id))!;
   }
 
   @override

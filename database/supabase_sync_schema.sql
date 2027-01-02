@@ -236,6 +236,8 @@ create table if not exists public.products (
   supplier_id text references public.suppliers(id),
   name text not null,
   name_hi text default '',
+  print_name text default '',
+  brand text default '',
   barcode text unique,
   sku text default '',
   category text not null default 'General',
@@ -256,6 +258,9 @@ create table if not exists public.products (
   deleted_at text,
   device_id text not null
 );
+
+alter table public.products add column if not exists print_name text default '';
+alter table public.products add column if not exists brand text default '';
 
 create table if not exists public.customers (
   id text primary key,
