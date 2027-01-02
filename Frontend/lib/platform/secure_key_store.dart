@@ -4,6 +4,7 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:android_id/android_id.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shopbill_backend/shopbill_backend.dart';
 import 'package:uuid/uuid.dart';
@@ -95,9 +96,10 @@ class SecureKeyStore {
     return generated;
   }
 
-  /// Recomputes a machine-bound device ID on Linux (`/etc/machine-id`) and
-  /// Windows (`MachineGuid`) instead of trusting a copied keyring entry.
-  /// Falls back to a full 122-bit UUID v4 on platforms without direct access (e.g. Android).
+  /// Recomputes a hardware/OS-bound device ID on Linux (`/etc/machine-id`),
+  /// Windows (`MachineGuid`), and Android (`Settings.Secure.ANDROID_ID`)
+  /// instead of trusting a copied or wiped keyring entry.
+  /// Falls back to a full 122-bit UUID v4 only when the OS ID is unavailable.
   Future<String> getOrCreateDeviceId() async {
     final machineRaw = await _readOsMachineId();
     if (machineRaw != null && machineRaw.isNotEmpty) {
@@ -112,7 +114,13 @@ class SecureKeyStore {
 
   Future<String?> _readOsMachineId() async {
     try {
-      if (Platform.isLinux) {
+      if (Platform.isAndroid) {
+        final id = (await const AndroidId().getId())?.trim().toLowerCase();
+        // Skip the well-known buggy emulator/Android 2.2 placeholder value.
+        if (id != null && id.isNotEmpty && id != '9774d56d682e549c') {
+          return 'android:$id';
+        }
+      } else if (Platform.isLinux) {
         for (final path in const [
           '/etc/machine-id',
           '/var/lib/dbus/machine-id',
