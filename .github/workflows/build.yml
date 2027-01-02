@@ -108,6 +108,73 @@ jobs:
           name: shopbill-linux-release
           path: Frontend/build/linux/x64/release/bundle/
 
+      - name: Package & publish Linux installer to GitHub Releases
+        if: matrix.target == 'linux' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          STAGE="shopbill-linux-x64"
+          rm -rf "$STAGE" ShopBill-linux-x64.tar.gz
+          mkdir -p "$STAGE"
+          cp -a Frontend/build/linux/x64/release/bundle/. "$STAGE/"
+          chmod +x "$STAGE/shopbill_app"
+
+          cat > "$STAGE/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+          INSTALL_DIR="$HOME/.local/share/shopbill"
+          BIN_DIR="$HOME/.local/bin"
+          DESKTOP_DIR="$HOME/.local/share/applications"
+
+          mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$DESKTOP_DIR"
+          rm -rf "$INSTALL_DIR"/*
+          cp -a "$SRC_DIR/shopbill_app" "$SRC_DIR/data" "$SRC_DIR/lib" "$INSTALL_DIR/"
+          chmod +x "$INSTALL_DIR/shopbill_app"
+          ln -sf "$INSTALL_DIR/shopbill_app" "$BIN_DIR/shopbill"
+
+          cat > "$DESKTOP_DIR/shopbill.desktop" <<DESK
+          [Desktop Entry]
+          Name=ShopBill
+          Comment=Offline GST Billing & POS
+          Exec=$INSTALL_DIR/shopbill_app
+          Terminal=false
+          Type=Application
+          Categories=Office;Finance;
+          StartupWMClass=shopbill_app
+          DESK
+
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
+          fi
+          echo "Installed ShopBill to $INSTALL_DIR"
+          echo "Launch from your app menu, or run: $BIN_DIR/shopbill"
+          EOF
+          chmod +x "$STAGE/install.sh"
+
+          cat > "$STAGE/uninstall.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          rm -rf "$HOME/.local/share/shopbill" "$HOME/.local/bin/shopbill" "$HOME/.local/share/applications/shopbill.desktop"
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+          fi
+          echo "Uninstalled ShopBill (your billing data in ~/Documents/ShopBill was kept)."
+          EOF
+          chmod +x "$STAGE/uninstall.sh"
+
+          tar -czf ShopBill-linux-x64.tar.gz "$STAGE"
+
+          NOTES=$'Direct downloads:\n\n- **Linux (x64):** Download `ShopBill-linux-x64.tar.gz`, then run:\n  ```bash\n  tar -xzf ShopBill-linux-x64.tar.gz && cd shopbill-linux-x64 && ./install.sh\n  ```\n  Installs for your user (no sudo) with an app menu shortcut and `shopbill` command.\n- **Android:** Download and install `ShopBill-android.apk`.'
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest ShopBill-linux-x64.tar.gz --clobber
+            gh release edit latest --title "ShopBill Latest Release" --notes "$NOTES"
+          else
+            gh release create latest ShopBill-linux-x64.tar.gz --title "ShopBill Latest Release" --notes "$NOTES" \
+              || gh release upload latest ShopBill-linux-x64.tar.gz --clobber
+          fi
+
       - name: Upload Windows bundle (.exe)
         if: matrix.target == 'windows'
         uses: actions/upload-artifact@v4
@@ -131,5 +198,6 @@ jobs:
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest ShopBill-android.apk --clobber
           else
-            gh release create latest ShopBill-android.apk --title "ShopBill Latest Android APK" --notes "Direct APK download for Android testing."
+            gh release create latest ShopBill-android.apk --title "ShopBill Latest Release" --notes "Direct downloads for Linux and Android." \
+              || gh release upload latest ShopBill-android.apk --clobber
           fi
