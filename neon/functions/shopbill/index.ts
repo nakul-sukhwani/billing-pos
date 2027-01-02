@@ -356,6 +356,50 @@ app.get("/health", async (c) => {
   });
 });
 
+// ---------------- Server-side Trial Ledger ----------------
+
+app.post("/functions/v1/trial-check", async (c) => {
+  let body: Record<string, unknown>;
+  try {
+    body = (await c.req.json()) as Record<string, unknown>;
+  } catch {
+    return c.json({ error: "Invalid JSON body" }, 400);
+  }
+  const deviceId =
+    typeof body.device_id === "string" ? body.device_id.trim() : "";
+  const platform =
+    typeof body.platform === "string"
+      ? body.platform.trim().toLowerCase().slice(0, 24)
+      : "";
+  if (!/^[A-Za-z0-9_-]{6,128}$/.test(deviceId)) {
+    return c.json({ error: "Invalid device_id" }, 400);
+  }
+  const res = await pool.query<{
+    device_id: string;
+    first_seen_at: string;
+    server_now: string;
+  }>(
+    `insert into public.device_trials (device_id, platform)
+     values ($1, $2)
+     on conflict (device_id) do update
+       set last_seen_at = now(),
+           platform = case when public.device_trials.platform = '' then excluded.platform else public.device_trials.platform end
+     returning device_id, first_seen_at, now() as server_now`,
+    [deviceId, platform],
+  );
+  const row = res.rows[0];
+  const firstSeen = new Date(row.first_seen_at);
+  const serverNow = new Date(row.server_now);
+  const expiresAt = new Date(firstSeen.getTime() + 7 * 24 * 60 * 60 * 1000);
+  return c.json({
+    device_id: row.device_id,
+    first_seen_at: firstSeen.toISOString(),
+    server_now: serverNow.toISOString(),
+    expires_at: expiresAt.toISOString(),
+    expired: serverNow.getTime() > expiresAt.getTime(),
+  });
+});
+
 // ---------------- Licensing Endpoint (same contract as Supabase Edge Fn) ----------------
 
 app.post("/functions/v1/activate-license", async (c) => {

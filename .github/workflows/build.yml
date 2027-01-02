@@ -89,17 +89,21 @@ jobs:
           flutter pub get
           flutter analyze --no-fatal-infos
           flutter test
+          APP_VER="$(sed -nE 's/^version:[[:space:]]*([^+[:space:]]+).*/\1/p' pubspec.yaml | head -n1)"
+          DART_DEFINES="--dart-define=APP_VERSION=$APP_VER --dart-define=APP_BUILD_NUMBER=${{ github.run_number }} --dart-define=APP_COMMIT_SHA=${{ github.sha }}"
           if [ "${{ matrix.target }}" = "linux" ]; then
-            flutter build linux --release
+            flutter build linux --release $DART_DEFINES
           elif [ "${{ matrix.target }}" = "android" ]; then
-            flutter build apk --release
+            flutter build apk --release $DART_DEFINES
           fi
 
       - name: Build Windows (.exe)
         if: matrix.target == 'windows'
         shell: pwsh
         working-directory: Frontend
-        run: flutter build windows --release
+        run: |
+          $appVer = (Select-String -Path pubspec.yaml -Pattern '^version:\s*([^\+\s]+)').Matches.Groups[1].Value
+          flutter build windows --release --dart-define="APP_VERSION=$appVer" --dart-define="APP_BUILD_NUMBER=${{ github.run_number }}" --dart-define="APP_COMMIT_SHA=${{ github.sha }}"
 
       - name: Upload Linux bundle
         if: matrix.target == 'linux'
@@ -166,13 +170,28 @@ jobs:
 
           tar -czf ShopBill-linux-x64.tar.gz "$STAGE"
 
-          NOTES=$'Direct downloads:\n\n- **Linux (x64):** Download `ShopBill-linux-x64.tar.gz`, then run:\n  ```bash\n  tar -xzf ShopBill-linux-x64.tar.gz && cd shopbill-linux-x64 && ./install.sh\n  ```\n  Installs for your user (no sudo) with an app menu shortcut and `shopbill` command.\n- **Android:** Download and install `ShopBill-android.apk`.'
+          APP_VER="$(sed -nE 's/^version:[[:space:]]*([^+[:space:]]+).*/\1/p' Frontend/pubspec.yaml | head -n1)"
+          cat > update.json <<EOF
+          {
+            "version": "$APP_VER",
+            "build_number": ${{ github.run_number }},
+            "commit_sha": "${{ github.sha }}",
+            "published_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "notes": "Latest build with Linux, Windows, and Android downloads.",
+            "android_url": "https://github.com/nakul-sukhwani/billing-pos/releases/download/latest/ShopBill-android.apk",
+            "linux_url": "https://github.com/nakul-sukhwani/billing-pos/releases/download/latest/ShopBill-linux-x64.tar.gz",
+            "windows_url": "https://github.com/nakul-sukhwani/billing-pos/releases/download/latest/ShopBill-windows-x64.zip",
+            "releases_url": "https://github.com/nakul-sukhwani/billing-pos/releases/tag/latest"
+          }
+          EOF
+
+          NOTES=$'Direct downloads:\n\n- **Linux (x64):** Download `ShopBill-linux-x64.tar.gz`, then run:\n  ```bash\n  tar -xzf ShopBill-linux-x64.tar.gz && cd shopbill-linux-x64 && ./install.sh\n  ```\n  Installs for your user (no sudo) with an app menu shortcut and `shopbill` command.\n- **Windows (x64):** Download and unzip `ShopBill-windows-x64.zip`, then run `shopbill_app.exe`.\n- **Android:** Download and install `ShopBill-android.apk`.'
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest ShopBill-linux-x64.tar.gz --clobber
-            gh release edit latest --title "ShopBill Latest Release" --notes "$NOTES"
+            gh release upload latest ShopBill-linux-x64.tar.gz update.json --clobber
+            gh release edit latest --title "ShopBill Latest Release (v$APP_VER build ${{ github.run_number }})" --notes "$NOTES"
           else
-            gh release create latest ShopBill-linux-x64.tar.gz --title "ShopBill Latest Release" --notes "$NOTES" \
-              || gh release upload latest ShopBill-linux-x64.tar.gz --clobber
+            gh release create latest ShopBill-linux-x64.tar.gz update.json --title "ShopBill Latest Release (v$APP_VER build ${{ github.run_number }})" --notes "$NOTES" \
+              || gh release upload latest ShopBill-linux-x64.tar.gz update.json --clobber
           fi
 
       - name: Upload Windows bundle (.exe)
@@ -181,6 +200,21 @@ jobs:
         with:
           name: shopbill-windows-release
           path: Frontend/build/windows/x64/runner/release/
+
+      - name: Publish Windows zip to GitHub Releases
+        if: matrix.target == 'windows' && github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Compress-Archive -Path Frontend/build/windows/x64/runner/release/* -DestinationPath ShopBill-windows-x64.zip -Force
+          gh release upload latest ShopBill-windows-x64.zip --clobber
+          if ($LASTEXITCODE -ne 0) {
+            gh release create latest ShopBill-windows-x64.zip --title "ShopBill Latest Release" --notes "Direct downloads for Linux, Windows, and Android."
+            if ($LASTEXITCODE -ne 0) {
+              gh release upload latest ShopBill-windows-x64.zip --clobber
+            }
+          }
 
       - name: Upload Android APK
         if: matrix.target == 'android'

@@ -47,6 +47,11 @@ class SecureKeyStore {
     return now;
   }
 
+  Future<void> writeTrialStartUtc(DateTime utc) => _storage.write(
+    key: _trialStartSlot,
+    value: utc.toUtc().toIso8601String(),
+  );
+
   Future<DateTime?> readLastSeenUtc() async {
     final raw = await _storage.read(key: _lastSeenSlot);
     return raw == null ? null : DateTime.tryParse(raw)?.toUtc();

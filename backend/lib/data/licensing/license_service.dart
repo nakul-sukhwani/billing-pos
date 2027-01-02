@@ -358,4 +358,36 @@ class LicenseService {
     }
     return decoded;
   }
+
+  /// Checks/records `device_id` in Neon `public.device_trials` (best-effort online).
+  /// Returns `(firstSeenUtc, serverNowUtc)` or `null` if offline / unreachable.
+  static Future<({DateTime firstSeenUtc, DateTime serverNowUtc})?>
+  checkServerTrial({
+    String apiUrl = kDefaultNeonApiUrl,
+    required String deviceId,
+    required String platform,
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    final client = HttpClient()..connectionTimeout = timeout;
+    try {
+      final uri = Uri.parse(
+        '${apiUrl.replaceAll(RegExp(r'/+$'), '')}/functions/v1/trial-check',
+      );
+      final req = await client.postUrl(uri).timeout(timeout);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({'device_id': deviceId, 'platform': platform}));
+      final res = await req.close().timeout(timeout);
+      if (res.statusCode < 200 || res.statusCode >= 300) return null;
+      final body = await res.transform(utf8.decoder).join().timeout(timeout);
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      final firstSeen = DateTime.tryParse('${j['first_seen_at']}')?.toUtc();
+      final serverNow = DateTime.tryParse('${j['server_now']}')?.toUtc();
+      if (firstSeen == null || serverNow == null) return null;
+      return (firstSeenUtc: firstSeen, serverNowUtc: serverNow);
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
 }

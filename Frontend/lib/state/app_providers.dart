@@ -293,7 +293,7 @@ final licenseStatusProvider = FutureProvider<LicenseStatus>((ref) async {
       ? keyringLastSeen
       : dbLastSeen;
 
-  final effectiveNow = LicenseVerifier.computeEffectiveNow(
+  var effectiveNow = LicenseVerifier.computeEffectiveNow(
     wallNowUtc: now,
     lastSeenUtc: lastSeen,
     monotonicElapsed: delta,
@@ -317,18 +317,38 @@ final licenseStatusProvider = FutureProvider<LicenseStatus>((ref) async {
     final dbStart = dbStartRaw == null
         ? null
         : DateTime.tryParse(dbStartRaw)?.toUtc();
-    final trialStart = (dbStart != null && dbStart.isBefore(keyringStart))
+    var trialStart = (dbStart != null && dbStart.isBefore(keyringStart))
         ? dbStart
         : keyringStart;
+    var evalNow = now;
+    var trustedServerTime = false;
+    final serverTrial = await LicenseService.checkServerTrial(
+      deviceId: expectedDeviceId,
+      platform: Platform.operatingSystem,
+    );
+    if (serverTrial != null) {
+      trustedServerTime = true;
+      if (serverTrial.serverNowUtc.isAfter(evalNow)) {
+        evalNow = serverTrial.serverNowUtc;
+      }
+      if (serverTrial.serverNowUtc.isAfter(effectiveNow)) {
+        effectiveNow = serverTrial.serverNowUtc;
+      }
+      if (serverTrial.firstSeenUtc.isBefore(trialStart)) {
+        trialStart = serverTrial.firstSeenUtc;
+      }
+    }
+    await keyStore.writeTrialStartUtc(trialStart);
     await env.store.setSetting(
       'license_trial_start_utc',
       trialStart.toIso8601String(),
     );
     status = LicenseVerifier.evaluateTrial(
       trialStartUtc: trialStart,
-      nowUtc: now,
+      nowUtc: evalNow,
       lastSeenUtc: lastSeen,
       monotonicElapsed: delta,
+      trustedServerTime: trustedServerTime,
     );
   }
 

@@ -12,6 +12,7 @@ import 'package:shopbill_backend/shopbill_backend.dart';
 
 import '../../core/i18n/strings.dart';
 import '../../core/theme/app_theme.dart';
+import '../../core/update/app_update_service.dart';
 import '../../platform/invoice_pdf_renderer.dart';
 import '../../platform/secure_key_store.dart';
 import '../../state/app_providers.dart';
@@ -1471,6 +1472,34 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
     }
   }
 
+  Future<void> _checkForUpdates() async {
+    setState(() => _busy = true);
+    final info = await AppUpdateService.fetchLatest();
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (info == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Could not check for updates right now. Check your internet connection.',
+          ),
+        ),
+      );
+      return;
+    }
+    if (info.isNewerThan()) {
+      await showAppUpdateDialog(context, info);
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'ShopBill is up to date (${AppUpdateService.currentDisplayLabel}).',
+        ),
+      ),
+    );
+  }
+
   Future<void> _registerSecondDeviceSeries() async {
     final serialCtrl = TextEditingController();
     final actCtrl = TextEditingController();
@@ -1611,6 +1640,35 @@ class _CloudSyncTabState extends ConsumerState<_CloudSyncTab> {
               ),
             ),
           ),
+        Card(
+          margin: const EdgeInsets.only(bottom: 12),
+          child: ListTile(
+            leading: const Icon(
+              Icons.system_update_outlined,
+              color: ShopBillColors.primary,
+            ),
+            title: const Text(
+              'App Updates',
+              style: TextStyle(fontWeight: FontWeight.w700),
+            ),
+            subtitle: Text(
+              'Installed: ${AppUpdateService.currentDisplayLabel}',
+            ),
+            trailing: Wrap(
+              spacing: 8,
+              children: [
+                TextButton(
+                  onPressed: () => AppUpdateService.openUrl(kReleasesPageUrl),
+                  child: const Text('Releases'),
+                ),
+                OutlinedButton(
+                  onPressed: _busy ? null : _checkForUpdates,
+                  child: const Text('Check now'),
+                ),
+              ],
+            ),
+          ),
+        ),
         if (widget.env.seriesPendingRegistration)
           Card(
             color: ShopBillColors.warningBg,

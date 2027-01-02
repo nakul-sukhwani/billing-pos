@@ -769,3 +769,13 @@ begin
   return 'inserted';
 end;
 $$;
+
+-- Server-side trial ledger: prevents clock rollback and OS/DB wipes from
+-- resetting the 7-day trial on devices with a stable machine/hardware ID.
+create table if not exists public.device_trials (
+  device_id text primary key,
+  platform text not null default '',
+  first_seen_at timestamptz not null default now(),
+  last_seen_at timestamptz not null default now()
+);
+

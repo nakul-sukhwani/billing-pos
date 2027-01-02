@@ -8,6 +8,7 @@ import 'package:shopbill_backend/shopbill_backend.dart';
 
 import 'core/i18n/strings.dart';
 import 'core/theme/app_theme.dart';
+import 'core/update/app_update_service.dart';
 import 'features/auth/license_activation_screen.dart';
 import 'features/billing/billing_screen.dart';
 import 'features/customers/customers_screen.dart';
@@ -59,285 +60,323 @@ class AppShell extends ConsumerWidget {
       SettingsScreen(env: env, user: user),
     ];
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isWide = constraints.maxWidth >= 900;
-        if (isWide) {
-          return Scaffold(
-            body: Row(
-              children: [
-                Container(
-                  width: 228,
-                  color: ShopBillColors.sidebar,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              s.t('app_title'),
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 19,
-                                fontWeight: FontWeight.w700,
+    return _UpdateCheckHost(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final isWide = constraints.maxWidth >= 900;
+          if (isWide) {
+            return Scaffold(
+              body: Row(
+                children: [
+                  Container(
+                    width: 228,
+                    color: ShopBillColors.sidebar,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                s.t('app_title'),
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 19,
+                                  fontWeight: FontWeight.w700,
+                                ),
                               ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              shopName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: ShopBillColors.sidebarMuted,
-                                fontSize: 12,
+                              const SizedBox(height: 4),
+                              Text(
+                                shopName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: ShopBillColors.sidebarMuted,
+                                  fontSize: 12,
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
-                      const Divider(color: Color(0xFF1F6359), height: 1),
-                      const SizedBox(height: 8),
-                      Expanded(
-                        child: ListView.builder(
-                          itemCount: items.length,
-                          itemBuilder: (_, i) {
-                            final selected = i == index;
-                            final item = items[i];
-                            return Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 2,
-                              ),
-                              child: Material(
-                                color: selected
-                                    ? ShopBillColors.sidebarActive
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(8),
-                                child: ListTile(
-                                  dense: true,
-                                  minLeadingWidth: 28,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  leading: Icon(
-                                    item.icon,
-                                    color: selected
-                                        ? ShopBillColors.sidebar
-                                        : ShopBillColors.sidebarMuted,
-                                    size: 20,
-                                  ),
-                                  title: Text(
-                                    item.label,
-                                    style: TextStyle(
+                        const Divider(color: Color(0xFF1F6359), height: 1),
+                        const SizedBox(height: 8),
+                        Expanded(
+                          child: ListView.builder(
+                            itemCount: items.length,
+                            itemBuilder: (_, i) {
+                              final selected = i == index;
+                              final item = items[i];
+                              return Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 2,
+                                ),
+                                child: Material(
+                                  color: selected
+                                      ? ShopBillColors.sidebarActive
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: ListTile(
+                                    dense: true,
+                                    minLeadingWidth: 28,
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    leading: Icon(
+                                      item.icon,
                                       color: selected
                                           ? ShopBillColors.sidebar
-                                          : ShopBillColors.sidebarText,
-                                      fontWeight: selected
-                                          ? FontWeight.w700
-                                          : FontWeight.w500,
-                                      fontSize: 14,
+                                          : ShopBillColors.sidebarMuted,
+                                      size: 20,
                                     ),
+                                    title: Text(
+                                      item.label,
+                                      style: TextStyle(
+                                        color: selected
+                                            ? ShopBillColors.sidebar
+                                            : ShopBillColors.sidebarText,
+                                        fontWeight: selected
+                                            ? FontWeight.w700
+                                            : FontWeight.w500,
+                                        fontSize: 14,
+                                      ),
+                                    ),
+                                    onTap: () => ref
+                                        .read(navIndexProvider.notifier)
+                                        .select(i),
                                   ),
-                                  onTap: () => ref
-                                      .read(navIndexProvider.notifier)
-                                      .select(i),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                        const Divider(color: Color(0xFF1F6359), height: 1),
+                        Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Text(
+                                '${user.fullName} (${user.role.name.toUpperCase()})',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: ShopBillColors.sidebarMuted,
+                                  fontSize: 12,
                                 ),
                               ),
-                            );
-                          },
-                        ),
-                      ),
-                      const Divider(color: Color(0xFF1F6359), height: 1),
-                      Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Text(
-                              '${user.fullName} (${user.role.name.toUpperCase()})',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: ShopBillColors.sidebarMuted,
-                                fontSize: 12,
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: TextButton(
+                                      style: TextButton.styleFrom(
+                                        foregroundColor: Colors.white,
+                                        backgroundColor:
+                                            ShopBillColors.sidebarHover,
+                                      ),
+                                      onPressed: () => ref
+                                          .read(langProvider.notifier)
+                                          .toggle(),
+                                      child: Text(
+                                        lang == AppLang.en ? 'हिंदी' : 'EN',
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: TextButton(
+                                      style: TextButton.styleFrom(
+                                        foregroundColor: const Color(
+                                          0xFFFFD8D0,
+                                        ),
+                                      ),
+                                      onPressed: () => ref
+                                          .read(currentUserProvider.notifier)
+                                          .signOut(),
+                                      child: Text(s.t('sign_out')),
+                                    ),
+                                  ),
+                                ],
                               ),
-                            ),
-                            const SizedBox(height: 8),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: TextButton(
-                                    style: TextButton.styleFrom(
-                                      foregroundColor: Colors.white,
-                                      backgroundColor:
-                                          ShopBillColors.sidebarHover,
-                                    ),
-                                    onPressed: () => ref
-                                        .read(langProvider.notifier)
-                                        .toggle(),
-                                    child: Text(
-                                      lang == AppLang.en ? 'हिंदी' : 'EN',
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: TextButton(
-                                    style: TextButton.styleFrom(
-                                      foregroundColor: const Color(0xFFFFD8D0),
-                                    ),
-                                    onPressed: () => ref
-                                        .read(currentUserProvider.notifier)
-                                        .signOut(),
-                                    child: Text(s.t('sign_out')),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: Column(
-                    children: [
-                      if (env.seriesPendingRegistration)
-                        _SeriesPendingBanner(
-                          onRegister: () =>
-                              ref.read(navIndexProvider.notifier).select(7),
-                        ),
-                      if (license != null &&
-                          license.kind != LicenseStateKind.activePaid)
-                        _LicenseBanner(env: env, status: license),
-                      Expanded(child: pages[index]),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          );
-        }
-
-        // Mobile / narrow Android layout (<= 5 bottom nav destinations)
-        final mobileNavIndex = index >= 4 ? 4 : index;
-        return Scaffold(
-          appBar: AppBar(
-            title: Text(shopName, maxLines: 1, overflow: TextOverflow.ellipsis),
-            actions: [
-              TextButton(
-                onPressed: () => ref.read(langProvider.notifier).toggle(),
-                child: Text(lang == AppLang.en ? 'हिंदी' : 'EN'),
-              ),
-              IconButton(
-                tooltip: s.t('sign_out'),
-                onPressed: () =>
-                    ref.read(currentUserProvider.notifier).signOut(),
-                icon: const Icon(Icons.logout),
-              ),
-            ],
-          ),
-          body: Column(
-            children: [
-              if (env.seriesPendingRegistration)
-                _SeriesPendingBanner(
-                  onRegister: () =>
-                      ref.read(navIndexProvider.notifier).select(7),
-                ),
-              if (license != null &&
-                  license.kind != LicenseStateKind.activePaid)
-                _LicenseBanner(env: env, status: license),
-              Expanded(child: pages[index]),
-            ],
-          ),
-          bottomNavigationBar: Container(
-            decoration: const BoxDecoration(
-              border: Border(
-                top: BorderSide(color: ShopBillColors.ledgerBorder),
-              ),
-            ),
-            child: NavigationBar(
-              selectedIndex: mobileNavIndex,
-              onDestinationSelected: (i) {
-                if (i < 4) {
-                  ref.read(navIndexProvider.notifier).select(i);
-                  return;
-                }
-                showModalBottomSheet<void>(
-                  context: context,
-                  builder: (ctx) => SafeArea(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        ListTile(
-                          leading: const Icon(Icons.people_outline),
-                          title: Text(s.t('nav_customers')),
-                          onTap: () {
-                            Navigator.pop(ctx);
-                            ref.read(navIndexProvider.notifier).select(4);
-                          },
-                        ),
-                        ListTile(
-                          leading: const Icon(Icons.local_shipping_outlined),
-                          title: Text(s.t('nav_suppliers')),
-                          onTap: () {
-                            Navigator.pop(ctx);
-                            ref.read(navIndexProvider.notifier).select(5);
-                          },
-                        ),
-                        ListTile(
-                          leading: const Icon(Icons.analytics_outlined),
-                          title: Text(s.t('nav_reports')),
-                          onTap: () {
-                            Navigator.pop(ctx);
-                            ref.read(navIndexProvider.notifier).select(6);
-                          },
-                        ),
-                        ListTile(
-                          leading: const Icon(Icons.settings_outlined),
-                          title: Text(s.t('nav_settings')),
-                          onTap: () {
-                            Navigator.pop(ctx);
-                            ref.read(navIndexProvider.notifier).select(7);
-                          },
+                            ],
+                          ),
                         ),
                       ],
                     ),
                   ),
-                );
-              },
-              destinations: [
-                NavigationDestination(
-                  icon: const Icon(Icons.dashboard_outlined),
-                  label: s.t('nav_dashboard'),
+                  Expanded(
+                    child: Column(
+                      children: [
+                        if (env.seriesPendingRegistration)
+                          _SeriesPendingBanner(
+                            onRegister: () =>
+                                ref.read(navIndexProvider.notifier).select(7),
+                          ),
+                        if (license != null &&
+                            license.kind != LicenseStateKind.activePaid)
+                          _LicenseBanner(env: env, status: license),
+                        Expanded(child: pages[index]),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }
+
+          // Mobile / narrow Android layout (<= 5 bottom nav destinations)
+          final mobileNavIndex = index >= 4 ? 4 : index;
+          return Scaffold(
+            appBar: AppBar(
+              title: Text(
+                shopName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => ref.read(langProvider.notifier).toggle(),
+                  child: Text(lang == AppLang.en ? 'हिंदी' : 'EN'),
                 ),
-                NavigationDestination(
-                  icon: const Icon(Icons.point_of_sale),
-                  label: s.t('nav_billing'),
-                ),
-                NavigationDestination(
-                  icon: const Icon(Icons.receipt_long),
-                  label: s.t('nav_invoices'),
-                ),
-                NavigationDestination(
-                  icon: const Icon(Icons.inventory_2_outlined),
-                  label: s.t('nav_products'),
-                ),
-                const NavigationDestination(
-                  icon: Icon(Icons.more_horiz),
-                  label: 'More',
+                IconButton(
+                  tooltip: s.t('sign_out'),
+                  onPressed: () =>
+                      ref.read(currentUserProvider.notifier).signOut(),
+                  icon: const Icon(Icons.logout),
                 ),
               ],
             ),
-          ),
-        );
-      },
+            body: Column(
+              children: [
+                if (env.seriesPendingRegistration)
+                  _SeriesPendingBanner(
+                    onRegister: () =>
+                        ref.read(navIndexProvider.notifier).select(7),
+                  ),
+                if (license != null &&
+                    license.kind != LicenseStateKind.activePaid)
+                  _LicenseBanner(env: env, status: license),
+                Expanded(child: pages[index]),
+              ],
+            ),
+            bottomNavigationBar: Container(
+              decoration: const BoxDecoration(
+                border: Border(
+                  top: BorderSide(color: ShopBillColors.ledgerBorder),
+                ),
+              ),
+              child: NavigationBar(
+                selectedIndex: mobileNavIndex,
+                onDestinationSelected: (i) {
+                  if (i < 4) {
+                    ref.read(navIndexProvider.notifier).select(i);
+                    return;
+                  }
+                  showModalBottomSheet<void>(
+                    context: context,
+                    builder: (ctx) => SafeArea(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ListTile(
+                            leading: const Icon(Icons.people_outline),
+                            title: Text(s.t('nav_customers')),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              ref.read(navIndexProvider.notifier).select(4);
+                            },
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.local_shipping_outlined),
+                            title: Text(s.t('nav_suppliers')),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              ref.read(navIndexProvider.notifier).select(5);
+                            },
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.analytics_outlined),
+                            title: Text(s.t('nav_reports')),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              ref.read(navIndexProvider.notifier).select(6);
+                            },
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.settings_outlined),
+                            title: Text(s.t('nav_settings')),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              ref.read(navIndexProvider.notifier).select(7);
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+                destinations: [
+                  NavigationDestination(
+                    icon: const Icon(Icons.dashboard_outlined),
+                    label: s.t('nav_dashboard'),
+                  ),
+                  NavigationDestination(
+                    icon: const Icon(Icons.point_of_sale),
+                    label: s.t('nav_billing'),
+                  ),
+                  NavigationDestination(
+                    icon: const Icon(Icons.receipt_long),
+                    label: s.t('nav_invoices'),
+                  ),
+                  NavigationDestination(
+                    icon: const Icon(Icons.inventory_2_outlined),
+                    label: s.t('nav_products'),
+                  ),
+                  const NavigationDestination(
+                    icon: Icon(Icons.more_horiz),
+                    label: 'More',
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
+}
+
+class _UpdateCheckHost extends StatefulWidget {
+  const _UpdateCheckHost({required this.child});
+  final Widget child;
+
+  @override
+  State<_UpdateCheckHost> createState() => _UpdateCheckHostState();
+}
+
+class _UpdateCheckHostState extends State<_UpdateCheckHost> {
+  static bool _checkedThisSession = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!_checkedThisSession) {
+      _checkedThisSession = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _checkSilently());
+    }
+  }
+
+  Future<void> _checkSilently() async {
+    final info = await AppUpdateService.fetchLatest();
+    if (!mounted || info == null || !info.isNewerThan()) return;
+    await showAppUpdateDialog(context, info);
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 class _NavItem {
